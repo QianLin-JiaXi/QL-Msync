@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+import json, hmac as hmac_mod, hashlib, os, sys, time, base64, tempfile, threading, re, subprocess, zipfile, shutil
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives import hashes
+except ImportError:
+    print("缺少依赖：pip install cryptography", file=sys.stderr); sys.exit(1)
+MGR_KEY_B64 = '{{KEY_B64}}'
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ADMIN_DIR = os.path.dirname(os.path.abspath(__file__))
+HOST = '127.0.0.1'; PORT = 8124
+MAX_BODY = 25 * 1024 * 1024; MAX_READ_SIZE = 2 * 1024 * 1024
+RATE_LIMIT_PER_MIN = 2000; REQUEST_MAX_AGE = 300; MGR_VERSION = 7
+TMP_SIZE_LIMIT = 5 * 1024 * 1024; TMP_CHECK_INTERVAL = 60
+FUTURE_TS_TOLERANCE = 30
+AUDIT_MAX_DAYS = 10; AUDIT_DAILY_LIMIT = 10 * 1024 * 1024; AUDIT_READ_CHUNK = 256 * 1024
+RIDS_MAX_ENTRIES = 10000
+RATE_FILES_MAX = 1000
+SYSTMP_MAX_ENTRIES = 100000
+SYSTMP_MAX_SECONDS = 30
+K = base64.b64decode(MGR_KEY_B64)
+def hkdf(ikm, info): return HKDF(algorithm=hashes.SHA256(), length=32, salt=b'\x00' * 32, info=info).derive(ikm)
+K_INNER = hkdf(K, b'msync/inner'); K_OUTER = hkdf(K, b'msync/outer'); K_MAC = hkdf(K, b'msync/mac')
+STATE_DIR = os.path.join(ADMIN_DIR, '.msync_state')
+MSYNC_TEMP_DIR = os.path.join(ADMIN_DIR, '.msync_temp')
+STATE_LOCK = threading.Lock()
+
+def ensure_dir_mode(d):
+    try:
+        if os.path.islink(d): return False
+        if not os.path.exists(d):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            with open(os.path.join(d, 'index.html'), 'w') as fp: fp.write('')
+            with open(os.path.join(d, '.htaccess'), 'w') as fp: fp.write('Require all denied\nDeny from all\n')
+            try: os.chmod(d, 0o700)
+            except Exception: pass
+            return True
+        if not os.path.isdir(d): return False
+        st = os.stat(d)
+        if hasattr(os, 'getuid') and os.getuid() != 0 and st.st_uid != os.getuid(): return False
+        if (st.st_mode & 0o077) != 0: return False
+        return True
+    except Exception:
+        return False
+def ensure_state_dir(): return ensure_dir_mode(STATE_DIR)
+def ensure_msync_temp_dir(): return ensure_dir_mode(MSYNC_TEMP_DIR)
+
+def state_dir_size_tmp_only():
+    try:
+        if not os.path.isdir(STATE_DIR): return 0
+        total = 0
+        for f in os.listdir(STATE_DIR):
+            if f.startswith('audit_'): continue
+            if f in ('rids.json', '.lastcheck', 'index.html', '.htaccess', 'rids.lock', 'r.lock'): continue
+            p = os.path.join(STATE_DIR, f)
+            try:
+                if os.path.isfile(p): total += os.path.getsize(p)
+            except Exception: pass
+        return total
+    except Exception: return 0
+
+def cleanup_state_if_needed():
+    try:
+        # v6 遗留清理
+        try:
+            for f in os.listdir(STATE_DIR):
+                if f.startswith('self_update_prev_') and f.endswith('.php'):
+                    try: os.unlink(os.path.join(STATE_DIR, f))
+                    except Exception: pass
+        except Exception: pass
+        if not os.path.isdir(STATE_DIR): return
+        mark = os.path.join(STATE_DIR, '.lastcheck'); now = time.time()
+        try:
+            if os.path.isfile(mark) and now - os.path.getmtime(mark) < TMP_CHECK_INTERVAL: return
+        except Exception: pass
+        try:
+            with open(mark, 'w') as fp: fp.write('')
+        except Exception: pass
+        if state_dir_size_tmp_only() <= TMP_SIZE_LIMIT: return
+        cutoff = now - 5 * 60
+        for f in os.listdir(STATE_DIR):
+            if not f.startswith('zip_'): continue
+            p = os.path.join(STATE_DIR, f)
+            try:
+                if os.path.getmtime(p) < cutoff: os.unlink(p)
+            except Exception: pass
+        for f in os.listdir(STATE_DIR):
+            if re.match(r'^r_[a-f0-9]+\.json$', f):
+                try: os.unlink(os.path.join(STATE_DIR, f))
+                except Exception: pass
+    except Exception: pass
+
+def msync_temp_size():
+    try:
+        if not os.path.isdir(MSYNC_TEMP_DIR): return 0
+        total = 0
+        for f in os.listdir(MSYNC_TEMP_DIR):
+            if f in ('.lastcheck', 'index.html', '.htaccess'): continue
+            p = os.path.join(MSYNC_TEMP_DIR, f)
+            try:
+                if os.path.isfile(p) and not os.path.islink(p): total += os.path.getsize(p)
+            except Exception: pass
+        return total
+    except Exception: return 0
+
+def cleanup_msync_temp_all(remove_dir=False):
+    deleted = 0; freed = 0
+    if not os.path.isdir(MSYNC_TEMP_DIR): return {'deleted': 0, 'freed': 0}
+    try:
+        for f in os.listdir(MSYNC_TEMP_DIR):
+            if f in ('index.html', '.htaccess'): continue
+            p = os.path.join(MSYNC_TEMP_DIR, f)
+            try:
+                st = os.lstat(p)
+                if not os.path.isfile(p) or os.path.islink(p): continue
+                sz = st.st_size
+                os.unlink(p); deleted += 1; freed += sz
+            except Exception: pass
+    except Exception: pass
+    if remove_dir:
+        try:
+            for f in os.listdir(MSYNC_TEMP_DIR):
+                p = os.path.join(MSYNC_TEMP_DIR, f)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    try: rrmdir(p)
+                    except Exception: pass
+            try: os.unlink(os.path.join(MSYNC_TEMP_DIR, 'index.html'))
+            except Exception: pass
+            try: os.unlink(os.path.join(MSYNC_TEMP_DIR, '.htaccess'))
+            except Exception: pass
+            try: os.rmdir(MSYNC_TEMP_DIR)
+            except Exception: pass
+        except Exception: pass
+    return {'deleted': deleted, 'freed': freed}
+
+def cleanup_msync_temp_if_needed():
+    try:
+        if not os.path.isdir(MSYNC_TEMP_DIR): return
+        mark = os.path.join(MSYNC_TEMP_DIR, '.lastcheck'); now = time.time()
+        try:
+            if os.path.isfile(mark) and now - os.path.getmtime(mark) < TMP_CHECK_INTERVAL: return
+        except Exception: pass
+        try:
+            with open(mark, 'w') as fp: fp.write('')
+        except Exception: pass
+        if msync_temp_size() <= TMP_SIZE_LIMIT: return
+        cleanup_msync_temp_all(False)
+    except Exception: pass
+
+def cleanup_old_audit():
+    try:
+        files = [f for f in os.listdir(STATE_DIR) if re.match(r'^audit_\d{8}\.log$', f)]
+        files.sort()
+        if len(files) <= AUDIT_MAX_DAYS: return
+        for f in files[:len(files) - AUDIT_MAX_DAYS]:
+            try: os.unlink(os.path.join(STATE_DIR, f))
+            except Exception: pass
+    except Exception: pass
+
+def audit_event(event, data=None):
+    if not ensure_state_dir(): return
+    try:
+        date_str = time.strftime('%Y%m%d')
+        log = os.path.join(STATE_DIR, 'audit_' + date_str + '.log')
+        size = 0
+        try: size = os.path.getsize(log)
+        except Exception: pass
+        if size >= AUDIT_DAILY_LIMIT:
+            marker = os.path.join(STATE_DIR, '.audit_full_' + date_str)
+            if not os.path.isfile(marker):
+                try:
+                    with open(marker, 'w') as fp: fp.write('')
+                    with open(log, 'a') as fp: fp.write('[AUDIT DAILY LIMIT REACHED]\n')
+                except Exception: pass
+            return
+        parts = ['ts=' + time.strftime('%Y-%m-%dT%H:%M:%S'), 'ev=' + event]
+        if data:
+            for k, v in data.items():
+                s = str(v).replace(' ', '_').replace('\n', '_').replace('\r', '_').replace('\t', '_')
+                if len(s) > 200: s = s[:200]
+                parts.append(f'{k}={s}')
+        with open(log, 'a') as fp: fp.write(' '.join(parts) + '\n')
+        cleanup_old_audit()
+    except Exception: pass
+
+def aes_enc(key, nonce, plain): return AESGCM(key).encrypt(nonce, plain, None)
+def aes_dec(key, nonce, data):
+    try: return AESGCM(key).decrypt(nonce, data, None)
+    except Exception: return None
+
+def check_rid(rid, req_ts):
+    if not rid or len(rid) != 32 or any(c not in '0123456789abcdef' for c in rid): return False
+    if not ensure_state_dir(): return True
+    with STATE_LOCK:
+        f = os.path.join(STATE_DIR, 'rids.json'); data = {}
+        try:
+            with open(f, 'r') as fp: data = json.load(fp) or {}
+        except Exception: pass
+        now = int(time.time()); req_ts = int(req_ts) if req_ts else 0
+        expiry = max(now, req_ts) + REQUEST_MAX_AGE + 60
+        keep = {k: v for k, v in data.items() if isinstance(v, int) and v > now}
+        if rid in keep: return False
+        keep[rid] = expiry
+        if len(keep) > RIDS_MAX_ENTRIES:
+            items = sorted(keep.items(), key=lambda kv: kv[1])
+            keep = dict(items[-RIDS_MAX_ENTRIES:])
+        try:
+            with open(f, 'w') as fp: json.dump(keep, fp)
+        except Exception: pass
+        return True
+
+def check_rate(ip):
+    if not ensure_state_dir(): return True
+    with STATE_LOCK:
+        f = os.path.join(STATE_DIR, 'r_' + hashlib.sha256(ip.encode()).hexdigest() + '.json')
+        now = int(time.time()); d = {'t': now, 'n': 0}
+        try:
+            with open(f, 'r') as fp:
+                tmp = json.load(fp)
+                if isinstance(tmp, dict) and 't' in tmp: d = tmp
+        except Exception: pass
+        if now - d.get('t', now) >= 60: d = {'t': now, 'n': 0}
+        d['n'] = d.get('n', 0) + 1
+        try:
+            with open(f, 'w') as fp: json.dump(d, fp)
+        except Exception: pass
+        # 控制 r_*.json 数量上限
+        try:
+            files = [x for x in os.listdir(STATE_DIR) if re.match(r'^r_[a-f0-9]+\.json$', x)]
+            if len(files) > RATE_FILES_MAX:
+                arr = []
+                for n in files:
+                    try: arr.append((os.path.getmtime(os.path.join(STATE_DIR, n)), n))
+                    except Exception: arr.append((0, n))
+                arr.sort()
+                excess = len(arr) - RATE_FILES_MAX
+                for i in range(excess):
+                    try: os.unlink(os.path.join(STATE_DIR, arr[i][1]))
+                    except Exception: pass
+        except Exception: pass
+        return d['n'] <= RATE_LIMIT_PER_MIN
+
+def path_inside(p, root):
+    p = p.replace('\\', '/'); root = root.replace('\\', '/').rstrip('/')
+    return p == root or p.startswith(root + '/')
+def safe_path(rel):
+    rel = str(rel or '').replace('\\', '/').strip('/')
+    if not rel: return ROOT_DIR
+    parts = [p for p in rel.split('/') if p and p != '.']
+    for p in parts:
+        if p == '..' or '\x00' in p: raise ValueError('E_PATH')
+    abs_path = os.path.join(ROOT_DIR, *parts)
+    if os.path.exists(abs_path):
+        real = os.path.realpath(abs_path)
+        if not path_inside(real, ROOT_DIR) and real != ROOT_DIR: raise ValueError('E_PATH')
+        return real
+    parent = os.path.dirname(abs_path)
+    while not os.path.exists(parent):
+        up = os.path.dirname(parent)
+        if up == parent: raise ValueError('E_PATH')
+        parent = up
+    real = os.path.realpath(parent)
+    if not path_inside(real, ROOT_DIR) and real != ROOT_DIR: raise ValueError('E_PATH')
+    return abs_path
+def rel_path(abs_path):
+    abs_n = abs_path.replace('\\', '/'); root = ROOT_DIR.replace('\\', '/')
+    if abs_n == root: return '/'
+    if abs_n.startswith(root + '/'): return abs_n[len(root):]
+    return abs_n
+def is_protected(abs_path):
+    a = abs_path.replace('\\', '/'); ad = ADMIN_DIR.replace('\\', '/')
+    return a == ad or a.startswith(ad + '/')
+def rrmdir(d):
+    for name in os.listdir(d):
+        full = os.path.join(d, name)
+        if is_protected(full): raise ValueError('E_PROTECTED')
+        if os.path.isdir(full) and not os.path.islink(full): rrmdir(full)
+        else: os.unlink(full)
+    os.rmdir(d)
+
+def run_cmd(args):
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=3)
+        if r.returncode == 0: return r.stdout.decode('utf-8', errors='replace')
+    except Exception: pass
+    return None
+def sysinfo_load():
+    try:
+        if hasattr(os, 'getloadavg'):
+            l = os.getloadavg()
+            return [round(l[0],2), round(l[1],2), round(l[2],2)]
+    except Exception: pass
+    try:
+        with open('/proc/loadavg') as f:
+            parts = f.read().split()[:3]
+            return [round(float(p),2) for p in parts]
+    except Exception: pass
+    return None
+def sysinfo_cpu_count():
+    try:
+        n = os.cpu_count()
+        if n and n > 0: return n
+    except Exception: pass
+    return None
+def sysinfo_mem_cgroup():
+    def read(p):
+        try:
+            with open(p) as f: return f.read().strip()
+        except Exception: return None
+    m = read('/sys/fs/cgroup/memory.max'); c = read('/sys/fs/cgroup/memory.current')
+    if m and c and m.isdigit() and c.isdigit():
+        t = int(m); u = int(c)
+        if 0 < t < 0x400000000000: return {'total': t, 'used': u, 'free': max(0, t - u)}
+    return None
+def sysinfo_mem():
+    cg = sysinfo_mem_cgroup()
+    if cg: return cg
+    try:
+        with open('/proc/meminfo') as f: mem = f.read()
+        m1 = re.search(r'MemTotal:\s+(\d+)\s+kB', mem)
+        m2 = re.search(r'MemAvailable:\s+(\d+)\s+kB', mem)
+        m3 = re.search(r'MemFree:\s+(\d+)\s+kB', mem)
+        if m1:
+            total = int(m1.group(1)) * 1024
+            free = int(m2.group(1)) * 1024 if m2 else (int(m3.group(1)) * 1024 if m3 else 0)
+            if total > 0 and free > 0: return {'total': total, 'free': free, 'used': total - free}
+    except Exception: pass
+    return None
+def sysinfo_disk():
+    try:
+        u = shutil.disk_usage(ROOT_DIR)
+        return {'total': u.total, 'free': u.free, 'used': u.used}
+    except Exception: pass
+    return None
+def sysinfo_uptime():
+    try:
+        with open('/proc/uptime') as f: return int(float(f.read().split()[0]))
+    except Exception: pass
+    return None
+def collect_sysinfo():
+    info = {}
+    load = sysinfo_load()
+    if load: info['load'] = load
+    nc = sysinfo_cpu_count()
+    if nc and nc > 0: info['cpu_count'] = nc
+    mem = sysinfo_mem()
+    if mem: info['mem'] = mem
+    disk = sysinfo_disk()
+    if disk: info['disk'] = disk
+    up = sysinfo_uptime()
+    if up is not None: info['uptime'] = up
+    info['time'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+    info['ts'] = int(time.time())
+    return info
+
+def cmd_ping():
+    return {
+        'version': MGR_VERSION, 'runtime': 'python', 'python': sys.version.split()[0],
+        'admin': os.path.basename(ADMIN_DIR), 'root': os.path.basename(ROOT_DIR), 'ts': int(time.time()),
+        'features': ['sysinfo','zip','copy','move','chunk','tmp_info','tmp_cleanup','audit_list','audit_read','sys_tmp_scan','sys_tmp_cleanup'],
+        'sysinfo': collect_sysinfo()
+    }
+def cmd_list(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.isdir(abs_p): raise ValueError('E_NOTDIR')
+    items = []
+    for name in os.listdir(abs_p):
+        full = os.path.join(abs_p, name)
+        try: st = os.stat(full)
+        except OSError: continue
+        is_dir = os.path.isdir(full)
+        items.append({'name': name, 'path': rel_path(full), 'type': 'dir' if is_dir else 'file', 'size': 0 if is_dir else st.st_size, 'mtime': int(st.st_mtime), 'protected': is_protected(full)})
+    items.sort(key=lambda x: (0 if x['type'] == 'dir' else 1, x['name']))
+    return {'path': rel_path(abs_p), 'items': items}
+def cmd_stat(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.exists(abs_p): raise ValueError('E_NOENT')
+    is_dir = os.path.isdir(abs_p); st = os.stat(abs_p)
+    return {'path': rel_path(abs_p), 'type': 'dir' if is_dir else 'file', 'size': 0 if is_dir else st.st_size, 'mtime': int(st.st_mtime), 'protected': is_protected(abs_p)}
+def cmd_read(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.isfile(abs_p): raise ValueError('E_NOFILE')
+    if os.path.getsize(abs_p) > MAX_READ_SIZE: raise ValueError('E_TOOBIG')
+    with open(abs_p, 'rb') as fp: data = fp.read()
+    return {'path': rel_path(abs_p), 'size': len(data), 'data_b64': base64.b64encode(data).decode()}
+def cmd_read_chunk(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.isfile(abs_p): raise ValueError('E_NOFILE')
+    offset = max(0, int(args.get('offset', 0) or 0))
+    ln = int(args.get('len', 0) or 0) or (2 * 1024 * 1024)
+    if ln <= 0: ln = 2 * 1024 * 1024
+    if ln > 4 * 1024 * 1024: ln = 4 * 1024 * 1024
+    size = os.path.getsize(abs_p)
+    if offset >= size:
+        return {'path': rel_path(abs_p), 'size': size, 'offset': offset, 'len': 0, 'data_b64': ''}
+    actual = min(ln, size - offset)
+    with open(abs_p, 'rb') as fp:
+        fp.seek(offset); data = fp.read(actual)
+    return {'path': rel_path(abs_p), 'size': size, 'offset': offset, 'len': len(data), 'data_b64': base64.b64encode(data).decode()}
+def cmd_write(args):
+    abs_p = safe_path(args.get('path', '')); mode = args.get('mode', 'overwrite')
+    if mode not in ('overwrite', 'append'): raise ValueError('E_ARG')
+    if is_protected(abs_p): raise ValueError('E_PROTECTED')
+    if os.path.isdir(abs_p): raise ValueError('E_ISDIR')
+    data = base64.b64decode(args.get('data_b64', '') or '')
+    d = os.path.dirname(abs_p)
+    if not os.path.isdir(d): os.makedirs(d, mode=0o755, exist_ok=True)
+    if mode == 'append':
+        with open(abs_p, 'ab') as fp: fp.write(data)
+        return {'path': rel_path(abs_p), 'size': os.path.getsize(abs_p), 'appended': len(data)}
+    tmp = os.path.join(d, '.msync-' + os.urandom(6).hex())
+    with open(tmp, 'wb') as fp: fp.write(data); fp.flush(); os.fsync(fp.fileno())
+    os.replace(tmp, abs_p)
+    try: os.chmod(abs_p, 0o644)
+    except Exception: pass
+    return {'path': rel_path(abs_p), 'size': len(data)}
+def cmd_mkdir(args):
+    abs_p = safe_path(args.get('path', ''))
+    if is_protected(abs_p): raise ValueError('E_PROTECTED')
+    if os.path.isdir(abs_p): return {'path': rel_path(abs_p), 'existed': True}
+    os.makedirs(abs_p, mode=0o755, exist_ok=True)
+    return {'path': rel_path(abs_p), 'created': True}
+def cmd_delete(args):
+    abs_p = safe_path(args.get('path', ''))
+    if is_protected(abs_p): raise ValueError('E_PROTECTED')
+    if abs_p == ROOT_DIR: raise ValueError('E_PATH')
+    if not os.path.exists(abs_p): raise ValueError('E_NOENT')
+    if os.path.isdir(abs_p):
+        if not args.get('recursive'): raise ValueError('E_ISDIR')
+        rrmdir(abs_p)
+    else: os.unlink(abs_p)
+    return {'path': rel_path(abs_p), 'deleted': True}
+def cmd_rename(args):
+    fr = safe_path(args.get('from', '')); to = safe_path(args.get('to', ''))
+    if is_protected(fr) or is_protected(to): raise ValueError('E_PROTECTED')
+    if not os.path.exists(fr): raise ValueError('E_NOENT')
+    if os.path.exists(to): raise ValueError('E_EXISTS')
+    d = os.path.dirname(to)
+    if not os.path.isdir(d): os.makedirs(d, mode=0o755, exist_ok=True)
+    os.rename(fr, to)
+    return {'from': rel_path(fr), 'to': rel_path(to)}
+def cmd_tree(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.isdir(abs_p): raise ValueError('E_NOTDIR')
+    files = []; stack = [abs_p]; guard = 0
+    while stack and guard < 200000:
+        guard += 1; d = stack.pop()
+        if is_protected(d): continue
+        try: entries = os.listdir(d)
+        except OSError: continue
+        for name in entries:
+            full = os.path.join(d, name)
+            if is_protected(full): continue
+            if os.path.isdir(full) and not os.path.islink(full): stack.append(full)
+            else:
+                try: st = os.stat(full)
+                except OSError: continue
+                files.append({'path': rel_path(full), 'size': st.st_size, 'sha256': None, 'protected': False})
+    return {'files': files}
+
+def copy_dir_recursive(src, dst):
+    if is_protected(src): raise ValueError('E_PROTECTED')
+    if not os.path.isdir(dst): os.makedirs(dst, mode=0o755, exist_ok=True)
+    for name in os.listdir(src):
+        s = os.path.join(src, name); d = os.path.join(dst, name)
+        if is_protected(s): continue
+        if os.path.islink(s): continue
+        if os.path.isdir(s): copy_dir_recursive(s, d)
+        else: shutil.copy2(s, d)
+def cmd_copy(args):
+    fr = safe_path(args.get('from', '')); to = safe_path(args.get('to', ''))
+    if is_protected(fr) or is_protected(to): raise ValueError('E_PROTECTED')
+    if fr == ROOT_DIR: raise ValueError('E_PATH')
+    if not os.path.exists(fr): raise ValueError('E_NOENT')
+    if os.path.exists(to): raise ValueError('E_EXISTS')
+    if os.path.isdir(fr):
+        if (to + '/').startswith(fr + '/'): raise ValueError('E_PATH')
+        copy_dir_recursive(fr, to)
+    else:
+        d = os.path.dirname(to)
+        if not os.path.isdir(d): os.makedirs(d, mode=0o755, exist_ok=True)
+        shutil.copy2(fr, to)
+    return {'from': rel_path(fr), 'to': rel_path(to)}
+def cmd_move(args):
+    fr = safe_path(args.get('from', '')); to = safe_path(args.get('to', ''))
+    if is_protected(fr) or is_protected(to): raise ValueError('E_PROTECTED')
+    if fr == ROOT_DIR: raise ValueError('E_PATH')
+    if not os.path.exists(fr): raise ValueError('E_NOENT')
+    if os.path.exists(to): raise ValueError('E_EXISTS')
+    if os.path.isdir(fr) and (to + '/').startswith(fr + '/'): raise ValueError('E_PATH')
+    d = os.path.dirname(to)
+    if not os.path.isdir(d): os.makedirs(d, mode=0o755, exist_ok=True)
+    try:
+        os.rename(fr, to)
+    except OSError:
+        if os.path.isdir(fr):
+            copy_dir_recursive(fr, to); rrmdir(fr)
+        else:
+            shutil.copy2(fr, to); os.unlink(fr)
+    return {'from': rel_path(fr), 'to': rel_path(to)}
+
+def cleanup_stale_zips():
+    if not os.path.isdir(MSYNC_TEMP_DIR): return
+    now = time.time()
+    try:
+        for f in os.listdir(MSYNC_TEMP_DIR):
+            if not f.startswith('zip_'): continue
+            p = os.path.join(MSYNC_TEMP_DIR, f)
+            try:
+                if now - os.path.getmtime(p) > 3600: os.unlink(p)
+            except Exception: pass
+    except Exception: pass
+def cmd_zip(args):
+    abs_p = safe_path(args.get('path', ''))
+    if not os.path.isdir(abs_p): raise ValueError('E_NOTDIR')
+    if is_protected(abs_p): raise ValueError('E_PROTECTED')
+    if abs_p == ROOT_DIR: raise ValueError('E_PATH')
+    if not ensure_msync_temp_dir(): raise ValueError('E_TEMP')
+    cleanup_stale_zips()
+    handle = os.urandom(16).hex()
+    tmp = os.path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.tmp')
+    final = os.path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip')
+    base_name = os.path.basename(abs_p) or 'folder'
+    MAX_TOTAL = 500 * 1024 * 1024; MAX_SINGLE = 100 * 1024 * 1024; MAX_FILES = 50000
+    total_size = 0; count = 0
+    try:
+        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for dirpath, dirnames, filenames in os.walk(abs_p, followlinks=False):
+                if is_protected(dirpath):
+                    dirnames[:] = []; continue
+                for d in list(dirnames):
+                    full = os.path.join(dirpath, d)
+                    if is_protected(full) or os.path.islink(full):
+                        dirnames.remove(d)
+                for f in filenames:
+                    full = os.path.join(dirpath, f)
+                    if is_protected(full) or os.path.islink(full): continue
+                    count += 1
+                    if count > MAX_FILES: raise ValueError('E_TOO_MANY')
+                    sz = os.path.getsize(full)
+                    if sz > MAX_SINGLE: continue
+                    total_size += sz
+                    if total_size > MAX_TOTAL: raise ValueError('E_TOOBIG')
+                    rel = os.path.relpath(full, abs_p).replace('\\', '/')
+                    zf.write(full, base_name + '/' + rel)
+        os.replace(tmp, final)
+    except Exception:
+        try: os.unlink(tmp)
+        except Exception: pass
+        raise
+    try: os.chmod(final, 0o600)
+    except Exception: pass
+    return {'handle': handle, 'name': base_name + '.zip', 'size': os.path.getsize(final)}
+def cmd_zip_read(args):
+    handle = str(args.get('handle', ''))
+    if not re.match(r'^[a-f0-9]{32}$', handle): raise ValueError('E_ARG')
+    offset = max(0, int(args.get('offset', 0) or 0))
+    ln = int(args.get('len', 0) or 0) or (2 * 1024 * 1024)
+    if ln <= 0: ln = 2 * 1024 * 1024
+    if ln > 4 * 1024 * 1024: ln = 4 * 1024 * 1024
+    p = os.path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip')
+    if not os.path.isfile(p): raise ValueError('E_NOENT')
+    size = os.path.getsize(p)
+    if offset >= size:
+        return {'offset': offset, 'len': 0, 'size': size, 'data_b64': ''}
+    actual = min(ln, size - offset)
+    with open(p, 'rb') as fp:
+        fp.seek(offset); data = fp.read(actual)
+    return {'offset': offset, 'len': len(data), 'size': size, 'data_b64': base64.b64encode(data).decode()}
+def cmd_zip_delete(args):
+    handle = str(args.get('handle', ''))
+    if not re.match(r'^[a-f0-9]{32}$', handle): raise ValueError('E_ARG')
+    p = os.path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip')
+    try:
+        if os.path.isfile(p): os.unlink(p)
+    except Exception: pass
+    return {'ok': True}
+
+def cmd_tmp_info():
+    try:
+        if not os.path.isdir(MSYNC_TEMP_DIR):
+            return {'dir': MSYNC_TEMP_DIR, 'files': 0, 'size': 0, 'exists': False, 'state_dir': STATE_DIR, 'state_exists': os.path.isdir(STATE_DIR)}
+        files = 0; total = 0
+        for f in os.listdir(MSYNC_TEMP_DIR):
+            p = os.path.join(MSYNC_TEMP_DIR, f)
+            try:
+                if os.path.isfile(p): files += 1; total += os.path.getsize(p)
+            except Exception: pass
+        return {'dir': MSYNC_TEMP_DIR, 'files': files, 'size': total, 'exists': True, 'state_dir': STATE_DIR, 'state_exists': os.path.isdir(STATE_DIR), 'state_size': state_dir_size_tmp_only()}
+    except Exception:
+        return {'dir': MSYNC_TEMP_DIR, 'files': 0, 'size': 0, 'exists': False, 'state_dir': STATE_DIR, 'state_exists': False}
+def cmd_tmp_cleanup(args):
+    remove_dir = bool(args.get('remove_dir'))
+    try:
+        if not os.path.isdir(MSYNC_TEMP_DIR): return {'ok': True, 'deleted': 0, 'freed': 0, 'existed': False, 'dir': 'msync_temp'}
+        r = cleanup_msync_temp_all(remove_dir)
+        return {'ok': True, 'deleted': r['deleted'], 'freed': r['freed'], 'existed': True, 'dir': 'msync_temp'}
+    except Exception:
+        raise ValueError('E_IO')
+
+SYS_TMP_SKIP_PREFIXES = (
+    'systemd-private-', 'snap-private-tmp', 'snap-private-',
+    '.X11-unix', '.XIM-unix', '.ICE-unix', '.font-unix', '.Test-unix',
+    '.org.chromium.', '.com.google.Chrome', '.waxwing-', '.esd-',
+    'ssh-XXXXXX', 'ssh-', '.X0-lock',
+)
+def sys_tmp_dirs(): return ['/tmp', '/var/tmp']
+def sys_tmp_should_skip(name, full):
+    for p in SYS_TMP_SKIP_PREFIXES:
+        if name.startswith(p): return True
+    try:
+        admin_real = os.path.realpath(ADMIN_DIR)
+        try: real = os.path.realpath(full)
+        except Exception: real = None
+        if real and (real == admin_real or (real + '/').startswith(admin_real + '/')): return True
+    except Exception: pass
+    return False
+def sys_tmp_size_fast(d, max_entries):
+    total = 0; count = 0
+    stack = [d]
+    while stack and count < max_entries:
+        cur = stack.pop()
+        try: entries = os.listdir(cur)
+        except OSError: continue
+        for name in entries:
+            count += 1
+            if count > max_entries: return total
+            full = os.path.join(cur, name)
+            try: st = os.lstat(full)
+            except OSError: continue
+            import stat as statmod
+            if statmod.S_ISLNK(st.st_mode): continue
+            if statmod.S_ISDIR(st.st_mode): stack.append(full)
+            else: total += st.st_size
+    return total
+def sys_tmp_rmdir_force(d):
+    try: entries = os.listdir(d)
+    except OSError: return False
+    for name in entries:
+        full = os.path.join(d, name)
+        try: st = os.lstat(full)
+        except OSError: continue
+        import stat as statmod
+        if statmod.S_ISLNK(st.st_mode):
+            try: os.unlink(full)
+            except Exception: pass
+            continue
+        if statmod.S_ISDIR(st.st_mode): sys_tmp_rmdir_force(full)
+        else:
+            try: os.unlink(full)
+            except Exception: pass
+    try:
+        os.rmdir(d); return True
+    except Exception: return False
+def cmd_sys_tmp_scan():
+    dirs = sys_tmp_dirs()
+    out = []
+    total_entries = 0; total_bytes = 0
+    count = 0; truncated = False
+    import stat as statmod
+    for d in dirs:
+        if not os.path.isdir(d): continue
+        try: st = os.lstat(d)
+        except OSError: continue
+        if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISDIR(st.st_mode): continue
+        try: names = os.listdir(d)
+        except OSError: continue
+        dcnt = 0; dbytes = 0
+        for name in names:
+            count += 1
+            if count > SYSTMP_MAX_ENTRIES: truncated = True; break
+            full = os.path.join(d, name)
+            try: fst = os.lstat(full)
+            except OSError: continue
+            if statmod.S_ISLNK(fst.st_mode): continue
+            if sys_tmp_should_skip(name, full): continue
+            dcnt += 1
+            if statmod.S_ISDIR(fst.st_mode): dbytes += sys_tmp_size_fast(full, 2000)
+            else: dbytes += fst.st_size
+        if dcnt > 0:
+            out.append({'dir': d, 'entries': dcnt, 'bytes': dbytes})
+            total_entries += dcnt; total_bytes += dbytes
+        if truncated: break
+    return {'dirs': out, 'total_entries': total_entries, 'total_bytes': total_bytes, 'truncated': truncated}
+def cmd_sys_tmp_cleanup():
+    dirs = sys_tmp_dirs()
+    out = []
+    total_deleted = 0; total_skipped = 0; total_freed = 0
+    count = 0; truncated = False
+    start = time.time()
+    import stat as statmod
+    for d in dirs:
+        if not os.path.isdir(d): continue
+        try: st = os.lstat(d)
+        except OSError: continue
+        if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISDIR(st.st_mode): continue
+        if not os.access(d, os.W_OK): continue
+        try: names = os.listdir(d)
+        except OSError: continue
+        dcnt = 0; dskip = 0; dfree = 0
+        for name in names:
+            count += 1
+            if count > SYSTMP_MAX_ENTRIES: truncated = True; break
+            if time.time() - start > SYSTMP_MAX_SECONDS: truncated = True; break
+            full = os.path.join(d, name)
+            try: fst = os.lstat(full)
+            except OSError: dskip += 1; continue
+            if statmod.S_ISLNK(fst.st_mode): dskip += 1; continue
+            if sys_tmp_should_skip(name, full): dskip += 1; continue
+            ok = False; sz = 0
+            if statmod.S_ISDIR(fst.st_mode):
+                sz = sys_tmp_size_fast(full, 5000)
+                ok = sys_tmp_rmdir_force(full)
+            else:
+                sz = fst.st_size
+                try: os.unlink(full); ok = True
+                except Exception: ok = False
+            if ok: dcnt += 1; dfree += sz
+            else: dskip += 1
+        if dcnt > 0 or dskip > 0:
+            out.append({'dir': d, 'deleted': dcnt, 'skipped': dskip, 'freed': dfree})
+            total_deleted += dcnt; total_skipped += dskip; total_freed += dfree
+        if truncated: break
+    return {'dirs': out, 'total_deleted': total_deleted, 'total_skipped': total_skipped, 'total_freed': total_freed, 'truncated': truncated}
+
+def cmd_audit_list():
+    if not os.path.isdir(STATE_DIR): return {'files': []}
+    out = []
+    try:
+        for f in os.listdir(STATE_DIR):
+            m = re.match(r'^audit_(\d{8})\.log$', f)
+            if not m: continue
+            try:
+                p = os.path.join(STATE_DIR, f); out.append({'date': m.group(1), 'size': os.path.getsize(p)})
+            except Exception: pass
+    except Exception: pass
+    out.sort(key=lambda x: x['date'])
+    return {'files': out}
+def cmd_audit_read(args):
+    date = str(args.get('date', ''))
+    if not re.match(r'^\d{8}$', date): raise ValueError('E_ARG')
+    p = os.path.join(STATE_DIR, 'audit_' + date + '.log')
+    if not os.path.isfile(p): raise ValueError('E_NOENT')
+    size = os.path.getsize(p)
+    offset = max(0, int(args.get('offset', 0) or 0))
+    ln = int(args.get('len', 0) or 0) or AUDIT_READ_CHUNK
+    if ln <= 0: ln = AUDIT_READ_CHUNK
+    if ln > AUDIT_READ_CHUNK: ln = AUDIT_READ_CHUNK
+    if offset >= size:
+        return {'date': date, 'size': size, 'offset': offset, 'len': 0, 'data_b64': ''}
+    actual = min(ln, size - offset)
+    with open(p, 'rb') as fp:
+        fp.seek(offset); data = fp.read(actual)
+    return {'date': date, 'size': size, 'offset': offset, 'len': len(data), 'data_b64': base64.b64encode(data).decode()}
+
+AUDIT_CMDS = {'write','delete','rename','mkdir','copy','move','zip','zip_delete','tmp_cleanup','sys_tmp_cleanup'}
+
+def dispatch(cmd, args):
+    ok = True; err = ''
+    try:
+        if cmd == 'ping': return cmd_ping()
+        if cmd == 'list': return cmd_list(args)
+        if cmd == 'stat': return cmd_stat(args)
+        if cmd == 'read': return cmd_read(args)
+        if cmd == 'read_chunk': return cmd_read_chunk(args)
+        if cmd == 'write': return cmd_write(args)
+        if cmd == 'mkdir': return cmd_mkdir(args)
+        if cmd == 'delete': return cmd_delete(args)
+        if cmd == 'rename': return cmd_rename(args)
+        if cmd == 'copy': return cmd_copy(args)
+        if cmd == 'move': return cmd_move(args)
+        if cmd == 'tree': return cmd_tree(args)
+        if cmd == 'zip': return cmd_zip(args)
+        if cmd == 'zip_read': return cmd_zip_read(args)
+        if cmd == 'zip_delete': return cmd_zip_delete(args)
+        if cmd == 'tmp_info': return cmd_tmp_info()
+        if cmd == 'tmp_cleanup': return cmd_tmp_cleanup(args)
+        if cmd == 'sys_tmp_scan': return cmd_sys_tmp_scan()
+        if cmd == 'sys_tmp_cleanup': return cmd_sys_tmp_cleanup()
+        if cmd == 'audit_list': return cmd_audit_list()
+        if cmd == 'audit_read': return cmd_audit_read(args)
+        raise ValueError('E_CMD')
+    except Exception as e:
+        ok = False; err = str(e); raise
+    finally:
+        if cmd in AUDIT_CMDS:
+            data = {'cmd': cmd, 'ok': 1 if ok else 0}
+            if err: data['err'] = err
+            if isinstance(args, dict):
+                for k in ('path','from','to','name','handle'):
+                    if args.get(k) is not None: data[k] = args[k]
+            audit_event('CMD', data)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _cors(self):
+        origin = self.headers.get('Origin', '*') or '*'
+        self.send_header('Access-Control-Allow-Origin', origin)
+        self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Max-Age', '600')
+        self.send_header('Vary', 'Origin')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+    def _send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code); self._cors()
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def _send_encrypted(self, data):
+        plain = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        in_n = os.urandom(12); in_c = aes_enc(K_INNER, in_n, plain)
+        out_plain = in_n + in_c; out_n = os.urandom(12); out_c = aes_enc(K_OUTER, out_n, out_plain)
+        mac = hmac_mod.new(K_MAC, out_n + out_c, hashlib.sha256).digest()
+        self._send_json(200, {'n': base64.b64encode(out_n).decode(), 'd': base64.b64encode(out_c).decode(), 'm': base64.b64encode(mac).decode()})
+    def do_OPTIONS(self): self.send_response(204); self._cors(); self.end_headers()
+    def do_GET(self): self.send_response(405); self._cors(); self.end_headers()
+    def do_POST(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0') or '0')
+            if length > MAX_BODY:
+                audit_event('AUTH_FAIL', {'reason': 'body_too_large', 'len': length})
+                self.send_response(413); self._cors(); self.end_headers(); return
+            if length <= 0:
+                self.send_response(400); self._cors(); self.end_headers(); return
+            body = self.rfile.read(length)
+            if len(body) > MAX_BODY:
+                self.send_response(413); self._cors(); self.end_headers(); return
+            env = json.loads(body.decode('utf-8'))
+            if not isinstance(env, dict) or 'n' not in env or 'd' not in env or 'm' not in env:
+                self.send_response(400); self._cors(); self.end_headers(); return
+            n = base64.b64decode(env['n']); d = base64.b64decode(env['d']); m = base64.b64decode(env['m'])
+            if len(n) != 12:
+                self.send_response(400); self._cors(); self.end_headers(); return
+            expect = hmac_mod.new(K_MAC, n + d, hashlib.sha256).digest()
+            if not hmac_mod.compare_digest(expect, m):
+                audit_event('AUTH_FAIL', {'reason': 'mac'})
+                self.send_response(403); self._cors(); self.end_headers(); return
+            outer = aes_dec(K_OUTER, n, d)
+            if not outer or len(outer) < 28:
+                audit_event('AUTH_FAIL', {'reason': 'outer'})
+                self.send_response(403); self._cors(); self.end_headers(); return
+            inner = aes_dec(K_INNER, outer[:12], outer[12:])
+            if not inner:
+                audit_event('AUTH_FAIL', {'reason': 'inner'})
+                self.send_response(403); self._cors(); self.end_headers(); return
+            req = json.loads(inner.decode('utf-8'))
+            if not isinstance(req, dict) or 'cmd' not in req or 'ts' not in req or 'rid' not in req:
+                self.send_response(400); self._cors(); self.end_headers(); return
+            now = int(time.time()); req_ts = int(req['ts'])
+            if req_ts < now - REQUEST_MAX_AGE or req_ts > now + FUTURE_TS_TOLERANCE:
+                audit_event('TIME_FAIL', {'cmd': req['cmd'], 'ts': req_ts, 'now': now})
+                return self._send_encrypted({'e': 'E_TIME'})
+            if not check_rid(str(req['rid']), req_ts):
+                audit_event('REPLAY', {'cmd': req['cmd'], 'rid': str(req['rid'])})
+                return self._send_encrypted({'e': 'E_REPLAY'})
+            ip = self.client_address[0] if self.client_address else '0.0.0.0'
+            if not check_rate(ip):
+                audit_event('RATE_FAIL', {'cmd': req['cmd']})
+                return self._send_encrypted({'e': 'E_RATE'})
+            cleanup_state_if_needed()
+            cleanup_msync_temp_if_needed()
+            try:
+                args = req.get('args') if isinstance(req.get('args'), dict) else {}
+                result = dispatch(str(req['cmd']), args)
+                self._send_encrypted({'r': result})
+            except Exception as ex:
+                msg = str(ex); code = msg if (msg.startswith('E_') and msg.isupper()) else 'E_SERVER'
+                self._send_encrypted({'e': code})
+        except Exception:
+            try:
+                self.send_response(500); self._cors(); self.end_headers()
+            except Exception: pass
+def main():
+    ensure_state_dir()
+    ensure_msync_temp_dir()
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f'[QL-Msync Python v{MGR_VERSION}] http://{HOST}:{PORT}')
+    try: srv.serve_forever()
+    except KeyboardInterrupt: pass
+if __name__ == '__main__': main()

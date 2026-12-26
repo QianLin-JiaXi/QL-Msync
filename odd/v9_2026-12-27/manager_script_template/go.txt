@@ -1,0 +1,1872 @@
+//go:build !windows
+// +build !windows
+
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	MgrKeyB64               = "{{KEY_B64}}"
+	RateLimitPerMin         = 2000
+	RequestMaxAge           = 300
+	MaxBody                 = 25 * 1024 * 1024
+	MaxReadSize             = 2 * 1024 * 1024
+	MaxAppendRead           = 100 * 1024 * 1024
+	MgrVersion              = 9
+	ListenAddr              = "127.0.0.1:8125"
+	TmpSizeLimit            = int64(5 * 1024 * 1024)
+	TmpCheckInterval        = int64(60)
+	FutureTsTolerance       = int64(30)
+	AuditMaxDays            = 10
+	AuditDailyLimit         = int64(10 * 1024 * 1024)
+	AuditReadChunk          = int64(256 * 1024)
+	RidsMaxEntries          = 10000
+	RateFilesMax            = 1000
+	SysTmpMaxEntries        = 100000
+	SysTmpMaxSeconds        = 30
+	TreeHashMaxBytes        = int64(1024 * 1024 * 1024)
+	TreeHashMaxFiles        = 50000
+	ZipMultiMaxPaths        = 1000
+	DeleteMultiMaxPaths     = 1000
+	UnauthRatePerMin        = 30
+	UnauthFilesMax          = 10000
+	TrafficRetentionDays    = 30
+	TrafficDailySizeLimit   = int64(100 * 1024 * 1024)
+	TrafficPerIpHourly      = 1000
+	TrafficQueryMaxBytes    = int64(200 * 1024 * 1024)
+	TrafficQueryMaxRecords  = 5000
+	TrafficMaxBackups       = 5
+	TrafficCntFilesMax      = 50000
+	TrafficHookBasename     = ".msync_traffic_hook.php"
+	TrafficMarkerBegin      = "# ===== QL-Msync Traffic Tracking BEGIN ====="
+	TrafficMarkerEnd        = "# ===== QL-Msync Traffic Tracking END ====="
+)
+
+var (
+	rootDir, adminDir, stateDir, msyncTempDir string
+	kInner, kOuter, kMac                       []byte
+	stateMu                                    sync.Mutex
+	unauthMu                                   sync.Mutex
+	serverRef                                  *http.Server
+)
+
+func hkdfSha256(ikm, info []byte, length int) []byte {
+	zeroSalt := make([]byte, 32)
+	mac := hmac.New(sha256.New, zeroSalt); mac.Write(ikm); prk := mac.Sum(nil)
+	var okm, t []byte
+	for i := byte(1); len(okm) < length; i++ {
+		h := hmac.New(sha256.New, prk); h.Write(t); h.Write(info); h.Write([]byte{i}); t = h.Sum(nil); okm = append(okm, t...)
+	}
+	return okm[:length]
+}
+func aesEnc(key, nonce, plain []byte) []byte { block, err := aes.NewCipher(key); if err != nil { return nil }; gcm, err := cipher.NewGCM(block); if err != nil { return nil }; return gcm.Seal(nil, nonce, plain, nil) }
+func aesDec(key, nonce, data []byte) []byte { block, err := aes.NewCipher(key); if err != nil { return nil }; gcm, err := cipher.NewGCM(block); if err != nil { return nil }; pt, err := gcm.Open(nil, nonce, data, nil); if err != nil { return nil }; return pt }
+
+type Envelope struct {
+	N string `json:"n"`
+	D string `json:"d"`
+	M string `json:"m"`
+}
+type InnerReq struct {
+	Cmd  string                 `json:"cmd"`
+	Args map[string]interface{} `json:"args"`
+	Ts   int64                  `json:"ts"`
+	Rid  string                 `json:"rid"`
+}
+type InnerResp struct {
+	R interface{} `json:"r,omitempty"`
+	E string      `json:"e,omitempty"`
+}
+
+func sendEncrypted(w http.ResponseWriter, data interface{}) {
+	plain, _ := json.Marshal(data)
+	inN := make([]byte, 12); io.ReadFull(rand.Reader, inN)
+	inC := aesEnc(kInner, inN, plain); if inC == nil { http.Error(w, "enc", 500); return }
+	outPlain := append(append([]byte{}, inN...), inC...)
+	outN := make([]byte, 12); io.ReadFull(rand.Reader, outN)
+	outC := aesEnc(kOuter, outN, outPlain); if outC == nil { http.Error(w, "enc", 500); return }
+	macData := append(append([]byte{}, outN...), outC...)
+	mac := hmac.New(sha256.New, kMac); mac.Write(macData); tag := mac.Sum(nil)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Envelope{N: base64.StdEncoding.EncodeToString(outN), D: base64.StdEncoding.EncodeToString(outC), M: base64.StdEncoding.EncodeToString(tag)})
+}
+
+func pathInside(p, root string) bool { p = filepath.ToSlash(p); root = strings.TrimSuffix(filepath.ToSlash(root), "/"); return p == root || strings.HasPrefix(p+"/", root+"/") }
+func nearestExisting(path string) string { for { if _, err := os.Lstat(path); err == nil { return path }; parent := filepath.Dir(path); if parent == path { return "" }; path = parent } }
+func safePath(rel string) (string, error) {
+	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	if rel == "" || rel == "." { return rootDir, nil }
+	parts := []string{}
+	for _, p := range strings.Split(rel, "/") { if p == "" || p == "." { continue }; if p == ".." || strings.Contains(p, "\x00") { return "", errors.New("E_PATH") }; parts = append(parts, p) }
+	if len(parts) == 0 { return rootDir, nil }
+	abs := filepath.Join(append([]string{rootDir}, parts...)...)
+	if _, err := os.Lstat(abs); err == nil { real, err := filepath.EvalSymlinks(abs); if err != nil || !pathInside(real, rootDir) { return "", errors.New("E_PATH") }; return real, nil }
+	near := nearestExisting(abs); if near == "" { return "", errors.New("E_PATH") }
+	real, err := filepath.EvalSymlinks(near); if err != nil || !pathInside(real, rootDir) { return "", errors.New("E_PATH") }
+	return abs, nil
+}
+func relPath(abs string) string { abs = filepath.ToSlash(abs); root := strings.TrimSuffix(filepath.ToSlash(rootDir), "/"); if abs == root { return "/" }; if strings.HasPrefix(abs+"/", root+"/") { return strings.TrimPrefix(abs, root) }; return abs }
+func isProtected(abs string) bool { a := filepath.ToSlash(abs); ad := filepath.ToSlash(adminDir); return a == ad || strings.HasPrefix(a+"/", ad+"/") }
+
+/* ---------------- 安全文件读写 ---------------- */
+func safeOpenRead(abs string, maxBytes int64) (*os.File, int64, error) {
+	lst, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) { return nil, 0, errors.New("E_NOENT") }
+		return nil, 0, errors.New("E_IO")
+	}
+	if lst.Mode()&os.ModeSymlink != 0 { return nil, 0, errors.New("E_PROTECTED") }
+	if !lst.Mode().IsRegular() { return nil, 0, errors.New("E_NOFILE") }
+	if maxBytes > 0 && lst.Size() > maxBytes { return nil, 0, errors.New("E_TOOBIG") }
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil { return nil, 0, errors.New("E_PATH") }
+	if !pathInside(real, rootDir) { return nil, 0, errors.New("E_PATH") }
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW
+	f, err := os.OpenFile(real, flags, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) { return nil, 0, errors.New("E_PROTECTED") }
+		if os.IsNotExist(err) { return nil, 0, errors.New("E_NOENT") }
+		return nil, 0, errors.New("E_IO")
+	}
+	fst, err := f.Stat()
+	if err != nil { f.Close(); return nil, 0, errors.New("E_IO") }
+	lstSys, ok1 := lst.Sys().(*syscall.Stat_t)
+	fstSys, ok2 := fst.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 || lstSys.Dev != fstSys.Dev || lstSys.Ino != fstSys.Ino {
+		f.Close(); return nil, 0, errors.New("E_PROTECTED")
+	}
+	return f, fst.Size(), nil
+}
+func safeOpenAppend(abs string) (*os.File, error) {
+	lst, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) { return nil, errors.New("E_NOENT") }
+		return nil, errors.New("E_IO")
+	}
+	if lst.Mode()&os.ModeSymlink != 0 { return nil, errors.New("E_PROTECTED") }
+	if !lst.Mode().IsRegular() { return nil, errors.New("E_ISDIR") }
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil { return nil, errors.New("E_PATH") }
+	if !pathInside(real, rootDir) { return nil, errors.New("E_PATH") }
+	flags := os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW
+	f, err := os.OpenFile(real, flags, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) { return nil, errors.New("E_PROTECTED") }
+		if os.IsNotExist(err) { return nil, errors.New("E_NOENT") }
+		return nil, errors.New("E_IO")
+	}
+	fst, err := f.Stat()
+	if err != nil { f.Close(); return nil, errors.New("E_IO") }
+	lstSys, ok1 := lst.Sys().(*syscall.Stat_t)
+	fstSys, ok2 := fst.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 || lstSys.Dev != fstSys.Dev || lstSys.Ino != fstSys.Ino {
+		f.Close(); return nil, errors.New("E_PROTECTED")
+	}
+	return f, nil
+}
+
+/* ---------------- 安全递归删除 ---------------- */
+func safeRrmdir(dir, rootBound string) error {
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil { return errors.New("E_PATH") }
+	if !pathInside(realDir, rootBound) { return errors.New("E_PATH") }
+	entries, err := os.ReadDir(realDir)
+	if err != nil { return errors.New("E_IO") }
+	for _, e := range entries {
+		full := filepath.Join(realDir, e.Name())
+		if isProtected(full) { return errors.New("E_PROTECTED") }
+		info, err := os.Lstat(full)
+		if err != nil { continue }
+		if info.Mode()&os.ModeSymlink != 0 { os.Remove(full); continue }
+		if info.IsDir() {
+			rr, err := filepath.EvalSymlinks(full)
+			if err != nil { continue }
+			if !pathInside(rr, rootBound) { return errors.New("E_PATH") }
+			if err := safeRrmdir(rr, rootBound); err != nil { return err }
+		} else { os.Remove(full) }
+	}
+	if err := os.Remove(realDir); err != nil { return errors.New("E_IO") }
+	return nil
+}
+func selfRrmdir(dir, rootBound string) {
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil { return }
+	if !pathInside(realDir, rootBound) { return }
+	entries, err := os.ReadDir(realDir)
+	if err != nil { return }
+	for _, e := range entries {
+		full := filepath.Join(realDir, e.Name())
+		info, err := os.Lstat(full)
+		if err != nil { continue }
+		if info.Mode()&os.ModeSymlink != 0 { os.Remove(full); continue }
+		if info.IsDir() {
+			rr, err := filepath.EvalSymlinks(full)
+			if err != nil { continue }
+			if !pathInside(rr, rootBound) { continue }
+			selfRrmdir(rr, rootBound)
+		} else { os.Remove(full) }
+	}
+	os.Remove(realDir)
+}
+
+/* ---------------- 目录准备 ---------------- */
+func ensureDirMode(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 { return false }
+		if !info.IsDir() { return false }
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			if os.Getuid() != 0 && int(st.Uid) != os.Getuid() { return false }
+		}
+		if info.Mode().Perm()&0o077 != 0 { return false }
+		return true
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil { return false }
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte{}, 0600)
+	os.WriteFile(filepath.Join(dir, ".htaccess"), []byte("Require all denied\nDeny from all\n"), 0600)
+	os.Chmod(dir, 0700)
+	return true
+}
+func ensureStateDir() bool     { return ensureDirMode(stateDir) }
+func ensureMsyncTempDir() bool { return ensureDirMode(msyncTempDir) }
+
+/* ---------------- STATE_DIR 懒清理 ---------------- */
+func stateDirSizeTmpOnly() int64 {
+	entries, err := os.ReadDir(stateDir); if err != nil { return 0 }
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() { continue }
+		n := e.Name()
+		if strings.HasPrefix(n, "audit_") { continue }
+		if n == "rids.json" || n == ".lastcheck" || n == "index.html" || n == ".htaccess" || n == "rids.lock" || n == "r.lock" || n == "selfupdate.lock" || n == "u.lock" { continue }
+		if strings.HasPrefix(n, "manager_backup_") { continue }
+		if strings.HasPrefix(n, "self_update_prev_") { continue }
+		if strings.HasPrefix(n, "u_") && strings.HasSuffix(n, ".json") { continue }
+		if strings.HasPrefix(n, ".unauth_limit_notified_") { continue }
+		info, err := e.Info(); if err != nil { continue }
+		total += info.Size()
+	}
+	return total
+}
+func cleanupStateIfNeeded() {
+	if _, err := os.Stat(stateDir); err != nil { return }
+	mark := filepath.Join(stateDir, ".lastcheck")
+	now := time.Now().Unix()
+	if info, err := os.Stat(mark); err == nil { if now-info.ModTime().Unix() < TmpCheckInterval { return } }
+	os.WriteFile(mark, []byte{}, 0600)
+	if stateDirSizeTmpOnly() <= TmpSizeLimit { return }
+	if entries, err := os.ReadDir(stateDir); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if strings.HasPrefix(n, "r_") && strings.HasSuffix(n, ".json") { os.Remove(filepath.Join(stateDir, n)) }
+		}
+	}
+}
+
+/* ---------------- MSYNC_TEMP 全清 ---------------- */
+func msyncTempSize() int64 {
+	entries, err := os.ReadDir(msyncTempDir); if err != nil { return 0 }
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() { continue }
+		n := e.Name()
+		if n == ".lastcheck" || n == "index.html" || n == ".htaccess" { continue }
+		info, err := e.Info(); if err != nil { continue }
+		total += info.Size()
+	}
+	return total
+}
+func cleanupMsyncTempAll(removeDir bool) (int, int64) {
+	var deleted int
+	var freed int64
+	if _, err := os.Stat(msyncTempDir); err != nil { return 0, 0 }
+	entries, err := os.ReadDir(msyncTempDir); if err != nil { return 0, 0 }
+	for _, e := range entries {
+		n := e.Name()
+		if n == "index.html" || n == ".htaccess" { continue }
+		full := filepath.Join(msyncTempDir, n)
+		info, err := os.Lstat(full); if err != nil { continue }
+		if info.Mode()&os.ModeSymlink != 0 { os.Remove(full); continue }
+		if !info.Mode().IsRegular() { continue }
+		sz := info.Size()
+		if err := os.Remove(full); err == nil { deleted++; freed += sz }
+	}
+	if removeDir {
+		if entries, err := os.ReadDir(msyncTempDir); err == nil {
+			for _, e := range entries {
+				full := filepath.Join(msyncTempDir, e.Name())
+				if e.IsDir() { selfRrmdir(full, msyncTempDir) } else { os.Remove(full) }
+			}
+		}
+		os.Remove(msyncTempDir)
+	}
+	return deleted, freed
+}
+func cleanupMsyncTempIfNeeded() {
+	if _, err := os.Stat(msyncTempDir); err != nil { return }
+	mark := filepath.Join(msyncTempDir, ".lastcheck")
+	now := time.Now().Unix()
+	if info, err := os.Stat(mark); err == nil { if now-info.ModTime().Unix() < TmpCheckInterval { return } }
+	os.WriteFile(mark, []byte{}, 0600)
+	if msyncTempSize() <= TmpSizeLimit { return }
+	cleanupMsyncTempAll(false)
+}
+
+/* ---------------- 审计 ---------------- */
+func cleanupOldAudit() {
+	entries, err := os.ReadDir(stateDir); if err != nil { return }
+	type df struct{ name, date string }
+	var list []df
+	var markers []string
+	for _, e := range entries {
+		n := e.Name()
+		if len(n) == len("audit_YYYYMMDD.log") && strings.HasPrefix(n, "audit_") && strings.HasSuffix(n, ".log") {
+			date := n[len("audit_"):len("audit_")+8]
+			if _, err := strconv.Atoi(date); err == nil { list = append(list, df{name: n, date: date}) }
+		} else if strings.HasPrefix(n, ".unauth_limit_notified_") {
+			markers = append(markers, n)
+		}
+	}
+	if len(list) > AuditMaxDays {
+		sort.Slice(list, func(i, j int) bool { return list[i].date < list[j].date })
+		for i := 0; i < len(list)-AuditMaxDays; i++ { os.Remove(filepath.Join(stateDir, list[i].name)) }
+	}
+	if len(markers) > AuditMaxDays {
+		sort.Strings(markers)
+		for i := 0; i < len(markers)-AuditMaxDays; i++ { os.Remove(filepath.Join(stateDir, markers[i])) }
+	}
+}
+func auditEvent(event string, data map[string]interface{}) {
+	if !ensureStateDir() { return }
+	dateStr := time.Now().Format("20060102")
+	log := filepath.Join(stateDir, "audit_"+dateStr+".log")
+	if info, err := os.Stat(log); err == nil && info.Size() >= AuditDailyLimit {
+		marker := filepath.Join(stateDir, ".audit_full_"+dateStr)
+		if _, err := os.Stat(marker); err != nil {
+			os.WriteFile(marker, []byte{}, 0600)
+			f, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			if err == nil { f.WriteString("[AUDIT DAILY LIMIT REACHED]\n"); f.Close() }
+		}
+		return
+	}
+	parts := []string{"ts=" + time.Now().Format(time.RFC3339), "ev=" + event}
+	for k, v := range data {
+		s := strings.NewReplacer(" ", "_", "\n", "_", "\r", "_", "\t", "_").Replace(fmt.Sprintf("%v", v))
+		if len(s) > 200 { s = s[:200] }
+		parts = append(parts, k+"="+s)
+	}
+	f, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err == nil { f.WriteString(strings.Join(parts, " ") + "\n"); f.Close() }
+	cleanupOldAudit()
+}
+
+/* ---------------- rid / rate / 未认证限速 ---------------- */
+func checkRid(rid string, reqTs int64) bool {
+	if len(rid) != 32 { return false }
+	for _, c := range rid { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+	if !ensureStateDir() { return true }
+	stateMu.Lock(); defer stateMu.Unlock()
+	file := filepath.Join(stateDir, "rids.json"); data := map[string]int64{}
+	if b, err := os.ReadFile(file); err == nil { json.Unmarshal(b, &data) }
+	now := time.Now().Unix()
+	expiry := reqTs; if now > expiry { expiry = now }; expiry += RequestMaxAge + 60
+	keep := map[string]int64{}
+	for k, v := range data { if v > now { keep[k] = v } }
+	if _, exists := keep[rid]; exists { return false }
+	keep[rid] = expiry
+	if len(keep) > RidsMaxEntries {
+		type kv struct { k string; v int64 }
+		arr := make([]kv, 0, len(keep))
+		for k, v := range keep { arr = append(arr, kv{k, v}) }
+		sort.Slice(arr, func(i, j int) bool { return arr[i].v < arr[j].v })
+		drop := len(arr) - RidsMaxEntries
+		for i := 0; i < drop; i++ { delete(keep, arr[i].k) }
+	}
+	b, _ := json.Marshal(keep); os.WriteFile(file, b, 0600)
+	return true
+}
+
+func isLoopbackAddr(addr string) bool {
+	if addr == "" { return false }
+	if addr == "127.0.0.1" || addr == "::1" || addr == "localhost" { return true }
+	if strings.HasPrefix(addr, "127.") { return true }
+	if strings.HasPrefix(addr, "::ffff:127.") { return true }
+	return false
+}
+
+// getRealIP 只在 RemoteAddr 是 loopback 时才信任 X-Real-IP / X-Forwarded-For（取最后一跳）。
+func getRealIP(r *http.Request) string {
+	remote := ""
+	if r != nil { remote = r.RemoteAddr }
+	if host, _, err := net.SplitHostPort(remote); err == nil { remote = host }
+	remote = strings.TrimSpace(remote)
+	if isLoopbackAddr(remote) {
+		if x := strings.TrimSpace(r.Header.Get("X-Real-IP")); x != "" {
+			if net.ParseIP(x) != nil { return x }
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				v := strings.TrimSpace(parts[i])
+				if v != "" && net.ParseIP(v) != nil { return v }
+			}
+		}
+	}
+	if remote == "" { return "0.0.0.0" }
+	return remote
+}
+
+func unauthFile(ip string) string {
+	mac := hmac.New(sha256.New, kMac)
+	mac.Write([]byte(ip))
+	sum := mac.Sum(nil)
+	return filepath.Join(stateDir, "u_"+hex.EncodeToString(sum)[:32]+".json")
+}
+
+func unauthGate(ip string) bool {
+	if !ensureStateDir() { return true }
+	f := unauthFile(ip)
+	b, err := os.ReadFile(f)
+	if err != nil { return true }
+	var d map[string]int64
+	if json.Unmarshal(b, &d) != nil { return true }
+	now := time.Now().Unix()
+	t, ok1 := d["t"]; n, ok2 := d["n"]
+	if !ok1 || !ok2 { return true }
+	if now-t >= 60 { return true }
+	return n < UnauthRatePerMin
+}
+
+func recordUnauthFailure(ip string) bool {
+	if !ensureStateDir() { return true }
+	unauthMu.Lock()
+	defer unauthMu.Unlock()
+	f := unauthFile(ip)
+	now := time.Now().Unix()
+	d := map[string]int64{"t": now, "n": 0}
+	if b, err := os.ReadFile(f); err == nil { json.Unmarshal(b, &d) }
+	if now-d["t"] >= 60 { d["t"] = now; d["n"] = 0 }
+	d["n"]++
+	b, _ := json.Marshal(d)
+	os.WriteFile(f, b, 0600)
+	if entries, err := os.ReadDir(stateDir); err == nil {
+		type fi struct { name string; mtime int64 }
+		var arr []fi
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, "u_") || !strings.HasSuffix(n, ".json") { continue }
+			var mt int64
+			if info, err := e.Info(); err == nil { mt = info.ModTime().Unix() }
+			arr = append(arr, fi{n, mt})
+		}
+		if len(arr) > UnauthFilesMax {
+			sort.Slice(arr, func(i, j int) bool { return arr[i].mtime < arr[j].mtime })
+			excess := len(arr) - UnauthFilesMax
+			for i := 0; i < excess; i++ { os.Remove(filepath.Join(stateDir, arr[i].name)) }
+		}
+	}
+	over := d["n"] > UnauthRatePerMin
+	if over {
+		dateStr := time.Now().UTC().Format("20060102")
+		marker := filepath.Join(stateDir, ".unauth_limit_notified_"+dateStr)
+		if _, err := os.Stat(marker); err != nil {
+			os.WriteFile(marker, []byte{}, 0600)
+			auditEvent("UNAUTH_RATE_LIMIT", map[string]interface{}{"ip": ip, "count": d["n"]})
+		}
+	}
+	return !over
+}
+
+func clearUnauthCount(ip string) {
+	if !ensureStateDir() { return }
+	f := unauthFile(ip)
+	os.Remove(f)
+}
+
+func checkRate(ip string) bool {
+	stateMu.Lock(); defer stateMu.Unlock()
+	h := sha256.Sum256([]byte(ip)); file := filepath.Join(stateDir, "r_"+hex.EncodeToString(h[:16])+".json")
+	now := time.Now().Unix(); d := map[string]int64{"t": now, "n": 0}
+	if b, err := os.ReadFile(file); err == nil { json.Unmarshal(b, &d) }
+	if now-d["t"] >= 60 { d["t"] = now; d["n"] = 0 }
+	d["n"]++
+	b, _ := json.Marshal(d); os.WriteFile(file, b, 0600)
+	if entries, err := os.ReadDir(stateDir); err == nil {
+		type fi struct { name string; mtime int64 }
+		var arr []fi
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, "r_") || !strings.HasSuffix(n, ".json") { continue }
+			var mt int64
+			if info, err := e.Info(); err == nil { mt = info.ModTime().Unix() }
+			arr = append(arr, fi{n, mt})
+		}
+		if len(arr) > RateFilesMax {
+			sort.Slice(arr, func(i, j int) bool { return arr[i].mtime < arr[j].mtime })
+			excess := len(arr) - RateFilesMax
+			for i := 0; i < excess; i++ { os.Remove(filepath.Join(stateDir, arr[i].name)) }
+		}
+	}
+	return d["n"] <= RateLimitPerMin
+}
+
+/* ---------------- sysinfo ---------------- */
+func sysinfoLoad() []float64 {
+	if data, err := os.ReadFile("/proc/loadavg"); err == nil { var l1, l5, l15 float64; if _, err := fmt.Sscanf(string(data), "%f %f %f", &l1, &l5, &l15); err == nil { r := func(x float64) float64 { return float64(int(x*100+0.5))/100 }; return []float64{r(l1), r(l5), r(l15)} } }
+	return nil
+}
+func sysinfoCpuCount() int {
+	if data, err := os.ReadFile("/proc/cpuinfo"); err == nil { n := 0; for _, line := range strings.Split(string(data), "\n") { if strings.HasPrefix(line, "processor") { n++ } }; if n > 0 { return n } }
+	return runtime.NumCPU()
+}
+func sysinfoMemCgroup() map[string]uint64 {
+	read := func(p string) (uint64, bool) { b, err := os.ReadFile(p); if err != nil { return 0, false }; v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); if err != nil { return 0, false }; return v, true }
+	if maxV2, ok1 := read("/sys/fs/cgroup/memory.max"); ok1 { if curV2, ok2 := read("/sys/fs/cgroup/memory.current"); ok2 && maxV2 > 0 && maxV2 < 0x400000000000 { return map[string]uint64{"total": maxV2, "used": curV2, "free": maxV2 - curV2} } }
+	return nil
+}
+func sysinfoMem() map[string]uint64 {
+	if m := sysinfoMemCgroup(); m != nil { return m }
+	if data, err := os.ReadFile("/proc/meminfo"); err == nil { var total, avail, fre uint64; for _, line := range strings.Split(string(data), "\n") { if strings.HasPrefix(line, "MemTotal:") { fmt.Sscanf(line, "MemTotal: %d kB", &total) } else if strings.HasPrefix(line, "MemAvailable:") { fmt.Sscanf(line, "MemAvailable: %d kB", &avail) } else if strings.HasPrefix(line, "MemFree:") { fmt.Sscanf(line, "MemFree: %d kB", &fre) } }; if total > 0 { f := avail; if f == 0 { f = fre }; if f > 0 { return map[string]uint64{"total": total * 1024, "free": f * 1024, "used": (total - f) * 1024} } } }
+	return nil
+}
+func sysinfoDisk() map[string]uint64 {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(rootDir, &stat); err == nil { total := stat.Blocks * uint64(stat.Bsize); free := stat.Bavail * uint64(stat.Bsize); if total > 0 { return map[string]uint64{"total": total, "free": free, "used": total - free} } }
+	return nil
+}
+func sysinfoUptime() uint64 {
+	if data, err := os.ReadFile("/proc/uptime"); err == nil { var up float64; if _, err := fmt.Sscanf(string(data), "%f", &up); err == nil { return uint64(up) } }
+	return 0
+}
+func collectSysinfo() map[string]interface{} {
+	info := map[string]interface{}{}
+	if l := sysinfoLoad(); l != nil { info["load"] = l }
+	if n := sysinfoCpuCount(); n > 0 { info["cpu_count"] = n }
+	if m := sysinfoMem(); m != nil { info["mem"] = m }
+	if d := sysinfoDisk(); d != nil { info["disk"] = d }
+	if u := sysinfoUptime(); u > 0 { info["uptime"] = u }
+	info["time"] = time.Now().Format(time.RFC3339); info["ts"] = time.Now().Unix()
+	return info
+}
+
+/* ---------------- 基础命令 ---------------- */
+func cmdPing() map[string]interface{} {
+	return map[string]interface{}{
+		"version": MgrVersion, "runtime": "go", "go": runtime.Version(),
+		"admin": filepath.Base(adminDir), "root": filepath.Base(rootDir), "ts": time.Now().Unix(),
+		"features": []string{"sysinfo","zip","zip_multi","copy","move","delete_multi","self_delete","self_delete_dir","tmp_info","tmp_cleanup","audit_list","audit_read","sys_tmp_scan","sys_tmp_cleanup","traffic_status","traffic_enable","traffic_disable","traffic_stats","traffic_query"},
+		"sysinfo": collectSysinfo(),
+	}
+}
+func cmdList(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	st, err := os.Stat(abs); if err != nil || !st.IsDir() { return nil, errors.New("E_NOTDIR") }
+	entries, err := os.ReadDir(abs); if err != nil { return nil, errors.New("E_IO") }
+	type Item struct {
+		Name      string `json:"name"`
+		Path      string `json:"path"`
+		Type      string `json:"type"`
+		Size      int64  `json:"size"`
+		Mtime     int64  `json:"mtime"`
+		Protected bool   `json:"protected"`
+	}
+	items := []Item{}
+	for _, e := range entries {
+		full := filepath.Join(abs, e.Name())
+		info, err := e.Info(); if err != nil { continue }
+		typ := "file"; sz := info.Size()
+		if info.IsDir() && info.Mode()&os.ModeSymlink == 0 { typ = "dir"; sz = 0 }
+		items = append(items, Item{Name: e.Name(), Path: relPath(full), Type: typ, Size: sz, Mtime: info.ModTime().Unix(), Protected: isProtected(full)})
+	}
+	return map[string]interface{}{"path": relPath(abs), "items": items}, nil
+}
+func cmdStat(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	st, err := os.Lstat(abs); if err != nil { return nil, errors.New("E_NOENT") }
+	typ := "file"; var sz int64 = 0
+	if st.IsDir() && st.Mode()&os.ModeSymlink == 0 { typ = "dir" } else { sz = st.Size() }
+	return map[string]interface{}{"path": relPath(abs), "type": typ, "size": sz, "mtime": st.ModTime().Unix(), "protected": isProtected(abs)}, nil
+}
+func cmdRead(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	f, size, err := safeOpenRead(abs, MaxReadSize); if err != nil { return nil, err }
+	defer f.Close()
+	data := make([]byte, 0, size)
+	buf := make([]byte, 65536)
+	var read int64
+	for read < size {
+		n, err := f.Read(buf); if n > 0 { data = append(data, buf[:n]...); read += int64(n) }; if err != nil { break }; if int64(len(data)) > MaxReadSize { return nil, errors.New("E_TOOBIG") }
+	}
+	return map[string]interface{}{"path": relPath(abs), "size": len(data), "data_b64": base64.StdEncoding.EncodeToString(data)}, nil
+}
+func cmdReadChunk(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	offset := int64(0); if v, ok := args["offset"]; ok { if f, ok := v.(float64); ok { offset = int64(f) } }
+	if offset < 0 { offset = 0 }
+	ln := int64(2 * 1024 * 1024); if v, ok := args["len"]; ok { if f, ok := v.(float64); ok && f > 0 { ln = int64(f) } }
+	if ln <= 0 { ln = 2 * 1024 * 1024 }; if ln > 4 * 1024 * 1024 { ln = 4 * 1024 * 1024 }
+	f, size, err := safeOpenRead(abs, 0); if err != nil { return nil, err }
+	defer f.Close()
+	if offset >= size { return map[string]interface{}{"path": relPath(abs), "size": size, "offset": offset, "len": 0, "data_b64": ""}, nil }
+	actual := ln; if offset+actual > size { actual = size - offset }
+	if offset > 0 { if _, err := f.Seek(offset, io.SeekStart); err != nil { return nil, errors.New("E_IO") } }
+	buf := make([]byte, actual)
+	var read int
+	for int64(read) < actual { n, err := f.Read(buf[read:]); if n > 0 { read += n }; if err != nil { break } }
+	return map[string]interface{}{"path": relPath(abs), "size": size, "offset": offset, "len": read, "data_b64": base64.StdEncoding.EncodeToString(buf[:read])}, nil
+}
+func cmdWrite(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); mode, _ := args["mode"].(string)
+	if mode != "overwrite" && mode != "append" { return nil, errors.New("E_ARG") }
+	abs, err := safePath(rel); if err != nil { return nil, err }
+	if isProtected(abs) { return nil, errors.New("E_PROTECTED") }
+	if st, err := os.Lstat(abs); err == nil && st.IsDir() { return nil, errors.New("E_ISDIR") }
+	dataB64, _ := args["data_b64"].(string); data, err := base64.StdEncoding.DecodeString(dataB64); if err != nil { return nil, errors.New("E_ARG") }
+	if mode == "append" {
+		f, err := safeOpenAppend(abs); if err != nil { return nil, err }
+		defer f.Close()
+		var written int
+		for written < len(data) { n, err := f.Write(data[written:]); if n > 0 { written += n }; if err != nil { return nil, errors.New("E_IO") } }
+		st, _ := f.Stat()
+		return map[string]interface{}{"path": relPath(abs), "size": st.Size(), "appended": len(data)}, nil
+	}
+	dir := filepath.Dir(abs); if _, err := os.Lstat(dir); err != nil { if err := os.MkdirAll(dir, 0755); err != nil { return nil, errors.New("E_MKDIR") } }
+	tmp := filepath.Join(dir, ".msync-"+randHex(6))
+	if err := os.WriteFile(tmp, data, 0644); err != nil { return nil, errors.New("E_IO") }
+	if err := os.Rename(tmp, abs); err != nil { os.Remove(tmp); return nil, errors.New("E_IO") }
+	return map[string]interface{}{"path": relPath(abs), "size": len(data)}, nil
+}
+func cmdMkdir(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	if isProtected(abs) { return nil, errors.New("E_PROTECTED") }
+	if st, err := os.Lstat(abs); err == nil && st.IsDir() { return map[string]interface{}{"path": relPath(abs), "existed": true}, nil }
+	if err := os.MkdirAll(abs, 0755); err != nil { return nil, errors.New("E_MKDIR") }
+	return map[string]interface{}{"path": relPath(abs), "created": true}, nil
+}
+func cmdDelete(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	if isProtected(abs) { return nil, errors.New("E_PROTECTED") }
+	if abs == rootDir { return nil, errors.New("E_PATH") }
+	st, err := os.Lstat(abs); if err != nil { return nil, errors.New("E_NOENT") }
+	if st.Mode()&os.ModeSymlink != 0 { if err := os.Remove(abs); err != nil { return nil, errors.New("E_IO") } }
+	else if st.IsDir() { rec, _ := args["recursive"].(bool); if !rec { return nil, errors.New("E_ISDIR") }; if err := safeRrmdir(abs, rootDir); err != nil { return nil, err } }
+	else { if err := os.Remove(abs); err != nil { return nil, errors.New("E_IO") } }
+	return map[string]interface{}{"path": relPath(abs), "deleted": true}, nil
+}
+func cmdDeleteMulti(args map[string]interface{}) (interface{}, error) {
+	raw, _ := args["items"].([]interface{})
+	if len(raw) > DeleteMultiMaxPaths { return nil, errors.New("E_TOO_MANY") }
+	deleted := []string{}
+	failed := []map[string]string{}
+	for _, r := range raw {
+		m, _ := r.(map[string]interface{})
+		p, _ := m["path"].(string)
+		recursive, _ := m["recursive"].(bool)
+		err := func() error {
+			abs, err := safePath(p); if err != nil { return err }
+			if isProtected(abs) { return errors.New("E_PROTECTED") }
+			if abs == rootDir { return errors.New("E_PATH") }
+			st, err := os.Lstat(abs); if err != nil { return errors.New("E_NOENT") }
+			if st.Mode()&os.ModeSymlink != 0 { return os.Remove(abs) }
+			if st.IsDir() { if !recursive { return errors.New("E_ISDIR") }; return safeRrmdir(abs, rootDir) }
+			return os.Remove(abs)
+		}()
+		if err != nil { failed = append(failed, map[string]string{"path": p, "err": err.Error()}) } else { deleted = append(deleted, p) }
+	}
+	return map[string]interface{}{"deleted": deleted, "failed": failed, "total": len(raw)}, nil
+}
+func cmdRename(args map[string]interface{}) (interface{}, error) {
+	from, _ := args["from"].(string); to, _ := args["to"].(string)
+	absFrom, err := safePath(from); if err != nil { return nil, err }
+	absTo, err := safePath(to); if err != nil { return nil, err }
+	if isProtected(absFrom) || isProtected(absTo) { return nil, errors.New("E_PROTECTED") }
+	if _, err := os.Lstat(absFrom); err != nil { return nil, errors.New("E_NOENT") }
+	if _, err := os.Lstat(absTo); err == nil { return nil, errors.New("E_EXISTS") }
+	parent := filepath.Dir(absTo); if _, err := os.Lstat(parent); err != nil { os.MkdirAll(parent, 0755) }
+	if err := os.Rename(absFrom, absTo); err != nil { return nil, errors.New("E_IO") }
+	return map[string]interface{}{"from": relPath(absFrom), "to": relPath(absTo)}, nil
+}
+func cmdTree(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string); abs, err := safePath(rel); if err != nil { return nil, err }
+	st, err := os.Stat(abs); if err != nil || !st.IsDir() { return nil, errors.New("E_NOTDIR") }
+	type FileEntry struct {
+		Path      string  `json:"path"`
+		Size      int64   `json:"size"`
+		Sha256    *string `json:"sha256"`
+		Protected bool    `json:"protected"`
+	}
+	files := []FileEntry{}; stack := []string{abs}; guard := 0
+	var hashBytes, hashCount int64; partial := false
+	for len(stack) > 0 && guard < 200000 {
+		guard++; d := stack[len(stack)-1]; stack = stack[:len(stack)-1]
+		if isProtected(d) { continue }
+		entries, err := os.ReadDir(d); if err != nil { continue }
+		for _, e := range entries {
+			full := filepath.Join(d, e.Name())
+			info, err := os.Lstat(full); if err != nil { continue }
+			if info.Mode()&os.ModeSymlink != 0 { continue }
+			if info.IsDir() { if !isProtected(full) { stack = append(stack, full) }; continue }
+			if !info.Mode().IsRegular() { continue }
+			if isProtected(full) { continue }
+			var shaPtr *string
+			if !partial {
+				if hashCount+1 > TreeHashMaxFiles || hashBytes+info.Size() > TreeHashMaxBytes {
+					partial = true
+				} else {
+					f2, sz, err := safeOpenRead(full, 0)
+					if err == nil {
+						h := sha256.New()
+						buf := make([]byte, 65536)
+						var total int64
+						for total < sz {
+							n, rerr := f2.Read(buf); if n > 0 { h.Write(buf[:n]); total += int64(n) }; if rerr != nil { break }
+						}
+						f2.Close()
+						sha := hex.EncodeToString(h.Sum(nil))
+						shaPtr = &sha
+						hashBytes += sz; hashCount++
+					} else { partial = true }
+				}
+			}
+			files = append(files, FileEntry{Path: relPath(full), Size: info.Size(), Sha256: shaPtr, Protected: false})
+		}
+	}
+	return map[string]interface{}{"files": files, "partial": partial, "hashed_files": hashCount, "hashed_bytes": hashBytes}, nil
+}
+
+/* ---------------- 复制 / 移动 ---------------- */
+func copyFile(src, dst string) error {
+	in, err := os.Open(src); if err != nil { return errors.New("E_IO") }
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); if err != nil { return errors.New("E_IO") }
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil { return errors.New("E_IO") }
+	return nil
+}
+func copyDirRecursive(src, dst string) error {
+	if isProtected(src) { return errors.New("E_PROTECTED") }
+	real, err := filepath.EvalSymlinks(src); if err != nil || !pathInside(real, rootDir) { return errors.New("E_PATH") }
+	if err := os.MkdirAll(dst, 0755); err != nil { return errors.New("E_MKDIR") }
+	entries, err := os.ReadDir(real); if err != nil { return errors.New("E_IO") }
+	for _, e := range entries {
+		s := filepath.Join(real, e.Name()); d := filepath.Join(dst, e.Name())
+		if isProtected(s) { continue }
+		info, err := os.Lstat(s); if err != nil { continue }
+		if info.Mode()&os.ModeSymlink != 0 { continue }
+		if info.IsDir() { if err := copyDirRecursive(s, d); err != nil { return err } } else { if err := copyFile(s, d); err != nil { return err } }
+	}
+	return nil
+}
+func cmdCopy(args map[string]interface{}) (interface{}, error) {
+	from, _ := args["from"].(string); to, _ := args["to"].(string)
+	absFrom, err := safePath(from); if err != nil { return nil, err }
+	absTo, err := safePath(to); if err != nil { return nil, err }
+	if isProtected(absFrom) || isProtected(absTo) { return nil, errors.New("E_PROTECTED") }
+	if absFrom == rootDir { return nil, errors.New("E_PATH") }
+	st, err := os.Lstat(absFrom); if err != nil { return nil, errors.New("E_NOENT") }
+	if _, err := os.Lstat(absTo); err == nil { return nil, errors.New("E_EXISTS") }
+	if st.Mode()&os.ModeSymlink != 0 { return nil, errors.New("E_PROTECTED") }
+	if st.IsDir() {
+		if strings.HasPrefix(absTo+"/", absFrom+"/") { return nil, errors.New("E_PATH") }
+		if err := copyDirRecursive(absFrom, absTo); err != nil { return nil, err }
+	} else {
+		d := filepath.Dir(absTo); if _, err := os.Lstat(d); err != nil { os.MkdirAll(d, 0755) }
+		if err := copyFile(absFrom, absTo); err != nil { return nil, err }
+	}
+	return map[string]interface{}{"from": relPath(absFrom), "to": relPath(absTo)}, nil
+}
+func cmdMove(args map[string]interface{}) (interface{}, error) {
+	from, _ := args["from"].(string); to, _ := args["to"].(string)
+	absFrom, err := safePath(from); if err != nil { return nil, err }
+	absTo, err := safePath(to); if err != nil { return nil, err }
+	if isProtected(absFrom) || isProtected(absTo) { return nil, errors.New("E_PROTECTED") }
+	if absFrom == rootDir { return nil, errors.New("E_PATH") }
+	st, err := os.Lstat(absFrom); if err != nil { return nil, errors.New("E_NOENT") }
+	if _, err := os.Lstat(absTo); err == nil { return nil, errors.New("E_EXISTS") }
+	if st.Mode()&os.ModeSymlink != 0 { return nil, errors.New("E_PROTECTED") }
+	if st.IsDir() && strings.HasPrefix(absTo+"/", absFrom+"/") { return nil, errors.New("E_PATH") }
+	d := filepath.Dir(absTo); if _, err := os.Lstat(d); err != nil { os.MkdirAll(d, 0755) }
+	if err := os.Rename(absFrom, absTo); err == nil { return map[string]interface{}{"from": relPath(absFrom), "to": relPath(absTo)}, nil }
+	if st.IsDir() {
+		if err := copyDirRecursive(absFrom, absTo); err != nil { return nil, err }
+		if err := safeRrmdir(absFrom, rootDir); err != nil { return nil, err }
+	} else {
+		if err := copyFile(absFrom, absTo); err != nil { return nil, err }
+		if err := os.Remove(absFrom); err != nil { return nil, err }
+	}
+	return map[string]interface{}{"from": relPath(absFrom), "to": relPath(absTo)}, nil
+}
+
+/* ---------------- Zip ---------------- */
+func cleanupStaleZips() {
+	entries, err := os.ReadDir(msyncTempDir); if err != nil { return }
+	now := time.Now()
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "zip_") { continue }
+		info, err := e.Info(); if err != nil { continue }
+		if now.Sub(info.ModTime()) > time.Hour { os.Remove(filepath.Join(msyncTempDir, name)) }
+	}
+}
+func cmdZip(args map[string]interface{}) (interface{}, error) {
+	rel, _ := args["path"].(string)
+	abs, err := safePath(rel); if err != nil { return nil, err }
+	st, err := os.Stat(abs); if err != nil || !st.IsDir() { return nil, errors.New("E_NOTDIR") }
+	if isProtected(abs) { return nil, errors.New("E_PROTECTED") }
+	if abs == rootDir { return nil, errors.New("E_PATH") }
+	if !ensureMsyncTempDir() { return nil, errors.New("E_TEMP") }
+	cleanupStaleZips()
+	handle := randHex(16)
+	tmp := filepath.Join(msyncTempDir, "zip_"+handle+".tmp")
+	final := filepath.Join(msyncTempDir, "zip_"+handle+".zip")
+	baseName := filepath.Base(abs)
+	if baseName == "." || baseName == string(filepath.Separator) { baseName = "folder" }
+	const MAX_TOTAL = int64(500 * 1024 * 1024)
+	const MAX_SINGLE = int64(100 * 1024 * 1024)
+	const MAX_FILES = 50000
+	var totalSize int64; fileCount := 0
+	f, err := os.Create(tmp); if err != nil { return nil, errors.New("E_IO") }
+	zw := zip.NewWriter(f)
+	walkErr := filepath.Walk(abs, func(p string, info os.FileInfo, err error) error {
+		if err != nil { return nil }
+		if isProtected(p) { if info != nil && info.IsDir() { return filepath.SkipDir }; return nil }
+		if info.Mode()&os.ModeSymlink != 0 { if info.IsDir() { return filepath.SkipDir }; return nil }
+		if info.IsDir() { return nil }
+		if !info.Mode().IsRegular() { return nil }
+		fileCount++; if fileCount > MAX_FILES { return errors.New("E_TOO_MANY") }
+		if info.Size() > MAX_SINGLE { return nil }
+		totalSize += info.Size(); if totalSize > MAX_TOTAL { return errors.New("E_TOOBIG") }
+		r, err := filepath.Rel(abs, p); if err != nil { return nil }
+		r = filepath.ToSlash(r)
+		w, err := zw.Create(baseName + "/" + r); if err != nil { return errors.New("E_ZIP") }
+		src, err := os.Open(p); if err != nil { return nil }
+		defer src.Close()
+		if _, err := io.Copy(w, src); err != nil { return errors.New("E_ZIP") }
+		return nil
+	})
+	if walkErr != nil { zw.Close(); f.Close(); os.Remove(tmp); return nil, walkErr }
+	if err := zw.Close(); err != nil { f.Close(); os.Remove(tmp); return nil, errors.New("E_ZIP") }
+	f.Close()
+	if err := os.Rename(tmp, final); err != nil { os.Remove(tmp); return nil, errors.New("E_IO") }
+	os.Chmod(final, 0600)
+	fst, err := os.Stat(final); if err != nil { return nil, errors.New("E_IO") }
+	return map[string]interface{}{"handle": handle, "name": baseName + ".zip", "size": fst.Size()}, nil
+}
+func cmdZipMulti(args map[string]interface{}) (interface{}, error) {
+	rawPaths, _ := args["paths"].([]interface{})
+	if len(rawPaths) == 0 { return nil, errors.New("E_ARG") }
+	if len(rawPaths) > ZipMultiMaxPaths { return nil, errors.New("E_TOO_MANY") }
+	if !ensureMsyncTempDir() { return nil, errors.New("E_TEMP") }
+	cleanupStaleZips()
+	handle := randHex(16)
+	tmp := filepath.Join(msyncTempDir, "zip_"+handle+".tmp")
+	final := filepath.Join(msyncTempDir, "zip_"+handle+".zip")
+	const MAX_TOTAL = int64(500 * 1024 * 1024)
+	const MAX_SINGLE = int64(100 * 1024 * 1024)
+	const MAX_FILES = 50000
+	var totalSize int64; fileCount := 0
+	skipped := []map[string]string{}
+	f, err := os.Create(tmp); if err != nil { return nil, errors.New("E_IO") }
+	zw := zip.NewWriter(f)
+	rootPrefix := filepath.ToSlash(rootDir)
+	rootPrefix = strings.TrimSuffix(rootPrefix, "/")
+	for _, rp := range rawPaths {
+		rel, _ := rp.(string)
+		abs, err := safePath(rel)
+		if err != nil { skipped = append(skipped, map[string]string{"path": rel, "reason": err.Error()}); continue }
+		if isProtected(abs) { skipped = append(skipped, map[string]string{"path": rel, "reason": "protected"}); continue }
+		st, err := os.Lstat(abs)
+		if err != nil { skipped = append(skipped, map[string]string{"path": rel, "reason": "noent"}); continue }
+		if st.Mode()&os.ModeSymlink != 0 { skipped = append(skipped, map[string]string{"path": rel, "reason": "symlink"}); continue }
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil || !pathInside(real, rootDir) { skipped = append(skipped, map[string]string{"path": rel, "reason": "path"}); continue }
+		inZip := strings.TrimPrefix(filepath.ToSlash(real), rootPrefix+"/")
+		if inZip == "" { continue }
+		if st.IsDir() {
+			walkErr := filepath.Walk(real, func(p string, info os.FileInfo, err error) error {
+				if err != nil { return nil }
+				if isProtected(p) || info.Mode()&os.ModeSymlink != 0 { if info.IsDir() { return filepath.SkipDir }; return nil }
+				if info.IsDir() || !info.Mode().IsRegular() { return nil }
+				fileCount++; if fileCount > MAX_FILES { return errors.New("E_TOO_MANY") }
+				if info.Size() > MAX_SINGLE { return nil }
+				totalSize += info.Size(); if totalSize > MAX_TOTAL { return errors.New("E_TOOBIG") }
+				subRel, _ := filepath.Rel(real, p)
+				local := inZip + "/" + filepath.ToSlash(subRel)
+				w, err := zw.Create(local); if err != nil { return errors.New("E_ZIP") }
+				src, err := os.Open(p); if err != nil { return nil }
+				defer src.Close()
+				io.Copy(w, src)
+				return nil
+			})
+			if walkErr != nil { zw.Close(); f.Close(); os.Remove(tmp); return nil, walkErr }
+		} else if st.Mode().IsRegular() {
+			if st.Size() > MAX_SINGLE { skipped = append(skipped, map[string]string{"path": rel, "reason": "toobig"}); continue }
+			totalSize += st.Size(); if totalSize > MAX_TOTAL { zw.Close(); f.Close(); os.Remove(tmp); return nil, errors.New("E_TOOBIG") }
+			w, err := zw.Create(inZip); if err != nil { zw.Close(); f.Close(); os.Remove(tmp); return nil, errors.New("E_ZIP") }
+			src, err := os.Open(real); if err != nil { continue }
+			io.Copy(w, src); src.Close()
+			fileCount++
+		}
+	}
+	if err := zw.Close(); err != nil { f.Close(); os.Remove(tmp); return nil, errors.New("E_ZIP") }
+	f.Close()
+	if err := os.Rename(tmp, final); err != nil { os.Remove(tmp); return nil, errors.New("E_IO") }
+	os.Chmod(final, 0600)
+	fst, _ := os.Stat(final)
+	name := "files_" + time.Now().Format("20060102_150405") + ".zip"
+	return map[string]interface{}{"handle": handle, "name": name, "size": fst.Size(), "skipped": skipped, "count": fileCount}, nil
+}
+func cmdZipRead(args map[string]interface{}) (interface{}, error) {
+	handle, _ := args["handle"].(string)
+	if len(handle) != 32 { return nil, errors.New("E_ARG") }
+	for _, c := range handle { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return nil, errors.New("E_ARG") } }
+	offset := int64(0); if v, ok := args["offset"]; ok { if f, ok := v.(float64); ok { offset = int64(f) } }
+	if offset < 0 { offset = 0 }
+	ln := int64(2 * 1024 * 1024); if v, ok := args["len"]; ok { if f, ok := v.(float64); ok && f > 0 { ln = int64(f) } }
+	if ln > 4*1024*1024 { ln = 4 * 1024 * 1024 }
+	p := filepath.Join(msyncTempDir, "zip_"+handle+".zip")
+	f, size, err := safeOpenRead(p, 0); if err != nil { return nil, err }
+	defer f.Close()
+	if offset >= size { return map[string]interface{}{"offset": offset, "len": 0, "size": size, "data_b64": ""}, nil }
+	actual := ln; if offset+actual > size { actual = size - offset }
+	if offset > 0 { f.Seek(offset, io.SeekStart) }
+	buf := make([]byte, actual)
+	var read int
+	for int64(read) < actual { n, err := f.Read(buf[read:]); if n > 0 { read += n }; if err != nil { break } }
+	return map[string]interface{}{"offset": offset, "len": read, "size": size, "data_b64": base64.StdEncoding.EncodeToString(buf[:read])}, nil
+}
+func cmdZipDelete(args map[string]interface{}) (interface{}, error) {
+	handle, _ := args["handle"].(string)
+	if len(handle) != 32 { return nil, errors.New("E_ARG") }
+	p := filepath.Join(msyncTempDir, "zip_"+handle+".zip")
+	os.Remove(p)
+	return map[string]interface{}{"ok": true}, nil
+}
+
+/* ---------------- .msync_temp / 系统临时目录 ---------------- */
+func cmdTmpInfo(args map[string]interface{}) (interface{}, error) {
+	result := map[string]interface{}{"dir": msyncTempDir, "state_dir": stateDir}
+	if _, err := os.Stat(msyncTempDir); err != nil {
+		result["files"] = 0; result["size"] = 0; result["exists"] = false
+	} else {
+		entries, err := os.ReadDir(msyncTempDir)
+		if err != nil { result["files"] = 0; result["size"] = 0; result["exists"] = false } else {
+			var files int; var total int64
+			for _, e := range entries {
+				info, err := e.Info(); if err != nil { continue }
+				if info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 { files++; total += info.Size() }
+			}
+			result["files"] = files; result["size"] = total; result["exists"] = true
+		}
+	}
+	if _, err := os.Stat(stateDir); err == nil {
+		result["state_exists"] = true
+		result["state_size"] = stateDirSizeTmpOnly()
+	} else { result["state_exists"] = false }
+	return result, nil
+}
+func cmdTmpCleanup(args map[string]interface{}) (interface{}, error) {
+	removeDir, _ := args["remove_dir"].(bool)
+	if _, err := os.Stat(msyncTempDir); err != nil {
+		return map[string]interface{}{"ok": true, "deleted": 0, "freed": 0, "existed": false, "dir": "msync_temp"}, nil
+	}
+	deleted, freed := cleanupMsyncTempAll(removeDir)
+	return map[string]interface{}{"ok": true, "deleted": deleted, "freed": freed, "existed": true, "dir": "msync_temp"}, nil
+}
+
+func sysTmpDirs() []string { return []string{"/tmp", "/var/tmp"} }
+var sysTmpSkipPrefixes = []string{
+	"systemd-private-", "snap-private-tmp", "snap-private-",
+	".X11-unix", ".XIM-unix", ".ICE-unix", ".font-unix", ".Test-unix",
+	".org.chromium.", ".com.google.Chrome", ".waxwing-", ".esd-",
+	"ssh-XXXXXX", "ssh-", ".X0-lock",
+}
+func sysTmpShouldSkip(name, full string) bool {
+	for _, p := range sysTmpSkipPrefixes { if strings.HasPrefix(name, p) { return true } }
+	adminReal, err := filepath.EvalSymlinks(adminDir)
+	if err != nil { adminReal = adminDir }
+	if real, err := filepath.EvalSymlinks(full); err == nil {
+		if real == adminReal || strings.HasPrefix(real+"/", adminReal+"/") { return true }
+	}
+	return false
+}
+func sysTmpSizeFast(dir string, maxEntries int) int64 {
+	var total int64; var count int
+	realRoot, err := filepath.EvalSymlinks(dir)
+	if err != nil { return 0 }
+	stack := []string{realRoot}
+	for len(stack) > 0 && count < maxEntries {
+		d := stack[len(stack)-1]; stack = stack[:len(stack)-1]
+		entries, err := os.ReadDir(d); if err != nil { continue }
+		for _, e := range entries {
+			count++; if count > maxEntries { return total }
+			full := filepath.Join(d, e.Name())
+			info, err := os.Lstat(full); if err != nil { continue }
+			if info.Mode()&os.ModeSymlink != 0 { continue }
+			if info.IsDir() {
+				rr, err := filepath.EvalSymlinks(full); if err != nil { continue }
+				if pathInside(rr, realRoot) { stack = append(stack, rr) }
+			} else { total += info.Size() }
+		}
+	}
+	return total
+}
+// Go 标准库 os.RemoveAll 内部使用 unlinkat/openat + 不跟随 symlink，天然安全
+func sysTmpRmdirForce(dir, rootBound string) bool {
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil || !pathInside(realDir, rootBound) { return false }
+	return os.RemoveAll(realDir) == nil
+}
+func cmdSysTmpScan(args map[string]interface{}) (interface{}, error) {
+	dirs := sysTmpDirs()
+	type DirInfo struct {
+		Dir     string `json:"dir"`
+		Entries int    `json:"entries"`
+		Bytes   int64  `json:"bytes"`
+	}
+	out := []DirInfo{}
+	var totalEntries int; var totalBytes int64
+	count := 0; truncated := false
+	for _, d := range dirs {
+		info, err := os.Lstat(d)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() { continue }
+		entries, err := os.ReadDir(d); if err != nil { continue }
+		dcnt := 0; var dbytes int64
+		for _, e := range entries {
+			count++; if count > SysTmpMaxEntries { truncated = true; break }
+			name := e.Name(); full := filepath.Join(d, name)
+			fi, err := os.Lstat(full); if err != nil { continue }
+			if fi.Mode()&os.ModeSymlink != 0 { continue }
+			if sysTmpShouldSkip(name, full) { continue }
+			dcnt++
+			if fi.IsDir() { dbytes += sysTmpSizeFast(full, 2000) } else { dbytes += fi.Size() }
+		}
+		if dcnt > 0 { out = append(out, DirInfo{Dir: d, Entries: dcnt, Bytes: dbytes}); totalEntries += dcnt; totalBytes += dbytes }
+		if truncated { break }
+	}
+	return map[string]interface{}{"dirs": out, "total_entries": totalEntries, "total_bytes": totalBytes, "truncated": truncated}, nil
+}
+func cmdSysTmpCleanup(args map[string]interface{}) (interface{}, error) {
+	dirs := sysTmpDirs()
+	type DirResult struct {
+		Dir     string `json:"dir"`
+		Deleted int    `json:"deleted"`
+		Skipped int    `json:"skipped"`
+		Freed   int64  `json:"freed"`
+	}
+	out := []DirResult{}
+	var totalDeleted, totalSkipped int; var totalFreed int64
+	count := 0; truncated := false
+	start := time.Now()
+	for _, d := range dirs {
+		info, err := os.Lstat(d)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() { continue }
+		realDir, err := filepath.EvalSymlinks(d); if err != nil { continue }
+		entries, err := os.ReadDir(realDir); if err != nil { continue }
+		dcnt, dskip := 0, 0; var dfree int64
+		for _, e := range entries {
+			count++; if count > SysTmpMaxEntries { truncated = true; break }
+			if int(time.Since(start).Seconds()) > SysTmpMaxSeconds { truncated = true; break }
+			name := e.Name(); full := filepath.Join(realDir, name)
+			fi, err := os.Lstat(full); if err != nil { dskip++; continue }
+			if fi.Mode()&os.ModeSymlink != 0 { dskip++; continue }
+			if sysTmpShouldSkip(name, full) { dskip++; continue }
+			ok := false; var sz int64
+			if fi.IsDir() {
+				sz = sysTmpSizeFast(full, 5000)
+				ok = sysTmpRmdirForce(full, realDir)
+			} else {
+				sz = fi.Size()
+				ok = os.Remove(full) == nil
+			}
+			if ok { dcnt++; dfree += sz } else { dskip++ }
+		}
+		if dcnt > 0 || dskip > 0 { out = append(out, DirResult{Dir: d, Deleted: dcnt, Skipped: dskip, Freed: dfree}); totalDeleted += dcnt; totalSkipped += dskip; totalFreed += dfree }
+		if truncated { break }
+	}
+	return map[string]interface{}{"dirs": out, "total_deleted": totalDeleted, "total_skipped": totalSkipped, "total_freed": totalFreed, "truncated": truncated}, nil
+}
+
+/* ---------------- 审计接口 ---------------- */
+func cmdAuditList(args map[string]interface{}) (interface{}, error) {
+	type F struct {
+		Date string `json:"date"`
+		Size int64  `json:"size"`
+	}
+	out := []F{}
+	entries, err := os.ReadDir(stateDir); if err != nil { return map[string]interface{}{"files": out}, nil }
+	for _, e := range entries {
+		n := e.Name()
+		if len(n) != len("audit_YYYYMMDD.log") || !strings.HasPrefix(n, "audit_") || !strings.HasSuffix(n, ".log") { continue }
+		date := n[len("audit_"):len("audit_")+8]
+		if _, err := strconv.Atoi(date); err != nil { continue }
+		info, err := e.Info(); if err != nil { continue }
+		out = append(out, F{Date: date, Size: info.Size()})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return map[string]interface{}{"files": out}, nil
+}
+func cmdAuditRead(args map[string]interface{}) (interface{}, error) {
+	date, _ := args["date"].(string)
+	if len(date) != 8 { return nil, errors.New("E_ARG") }
+	for _, c := range date { if c < '0' || c > '9' { return nil, errors.New("E_ARG") } }
+	p := filepath.Join(stateDir, "audit_"+date+".log")
+	f, size, err := safeOpenRead(p, 0); if err != nil { return nil, err }
+	defer f.Close()
+	offset := int64(0); if v, ok := args["offset"]; ok { if f2, ok := v.(float64); ok { offset = int64(f2) } }
+	if offset < 0 { offset = 0 }
+	ln := AuditReadChunk; if v, ok := args["len"]; ok { if f2, ok := v.(float64); ok && int64(f2) > 0 { ln = int64(f2) } }
+	if ln <= 0 { ln = AuditReadChunk }; if ln > AuditReadChunk { ln = AuditReadChunk }
+	if offset >= size { return map[string]interface{}{"date": date, "size": size, "offset": offset, "len": 0, "data_b64": ""}, nil }
+	actual := ln; if offset+actual > size { actual = size - offset }
+	if offset > 0 { f.Seek(offset, io.SeekStart) }
+	buf := make([]byte, actual)
+	var read int
+	for int64(read) < actual { n, err := f.Read(buf[read:]); if n > 0 { read += n }; if err != nil { break } }
+	return map[string]interface{}{"date": date, "size": size, "offset": offset, "len": read, "data_b64": base64.StdEncoding.EncodeToString(buf[:read])}, nil
+}
+
+/* ---------------- 流量记录 ---------------- */
+func trafficDir() string        { return filepath.Join(stateDir, "traffic") }
+func trafficHtaccessPath() string { return filepath.Join(rootDir, ".htaccess") }
+func trafficHookPath() string   { return filepath.Join(adminDir, TrafficHookBasename) }
+
+func ensureTrafficDir() bool { return ensureDirMode(trafficDir()) }
+
+func cleanupOldTraffic() {
+	d := trafficDir()
+	if _, err := os.Stat(d); err != nil { return }
+	mark := filepath.Join(d, ".traffic_lastclean")
+	now := time.Now().Unix()
+	if info, err := os.Stat(mark); err == nil && now-info.ModTime().Unix() < 300 { return }
+	os.WriteFile(mark, []byte{}, 0600)
+	cutoff := now - TrafficRetentionDays*86400
+	entries, err := os.ReadDir(d)
+	if err != nil { return }
+	cntFiles := []string{}
+	for _, e := range entries {
+		n := e.Name()
+		full := filepath.Join(d, n)
+		if len(n) == len("traffic_YYYYMMDD.jsonl") && strings.HasPrefix(n, "traffic_") && strings.HasSuffix(n, ".jsonl") {
+			date := n[len("traffic_"):len("traffic_")+8]
+			if t, err := time.ParseInLocation("20060102", date, time.UTC); err == nil {
+				if t.Unix() < cutoff { os.Remove(full) }
+			}
+			continue
+		}
+		if strings.HasPrefix(n, ".cnt_") {
+			cntFiles = append(cntFiles, full); continue
+		}
+		if len(n) == len(".traffic_full_YYYYMMDD") && strings.HasPrefix(n, ".traffic_full_") {
+			date := n[len(".traffic_full_"):len(".traffic_full_")+8]
+			if t, err := time.ParseInLocation("20060102", date, time.UTC); err == nil {
+				if t.Unix() < cutoff { os.Remove(full) }
+			}
+			continue
+		}
+	}
+	if len(cntFiles) > TrafficCntFilesMax {
+		type fi struct { path string; mt int64 }
+		arr := make([]fi, 0, len(cntFiles))
+		for _, p := range cntFiles {
+			var mt int64
+			if info, err := os.Stat(p); err == nil { mt = info.ModTime().Unix() }
+			arr = append(arr, fi{p, mt})
+		}
+		sort.Slice(arr, func(i, j int) bool { return arr[i].mt < arr[j].mt })
+		excess := len(arr) - TrafficCntFilesMax
+		for i := 0; i < excess; i++ { os.Remove(arr[i].path) }
+	}
+}
+
+func trafficHtaccessBlock() string {
+	hookEsc := strings.ReplaceAll(trafficHookPath(), `"`, `\"`)
+	lines := []string{
+		TrafficMarkerBegin,
+		"# This block is automatically managed by QL-Msync.",
+		"# It enables server access tracking so you can analyze traffic",
+		"# and detect potential DDoS attacks from the QL-Msync panel.",
+		"# DO NOT DELETE OR MODIFY THIS BLOCK MANUALLY.",
+		"# To disable tracking, use the panel: Server Manager -> Access Log.",
+		`php_value auto_prepend_file "` + hookEsc + `"`,
+		TrafficMarkerEnd,
+	}
+	return strings.Join(lines, "\n")
+}
+func htaccessHasOurBlock(content string) bool {
+	return strings.Contains(content, TrafficMarkerBegin) && strings.Contains(content, TrafficMarkerEnd)
+}
+func htaccessStripOurBlock(content string) string {
+	if !htaccessHasOurBlock(content) { return content }
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	inBlock := false
+	for _, ln := range lines {
+		if !inBlock && strings.Contains(ln, TrafficMarkerBegin) { inBlock = true; continue }
+		if inBlock && strings.Contains(ln, TrafficMarkerEnd) { inBlock = false; continue }
+		if inBlock { continue }
+		out = append(out, ln)
+	}
+	return strings.Join(out, "\n")
+}
+func htaccessHasOtherPrepend(content string) bool {
+	stripped := strings.ToLower(htaccessStripOurBlock(content))
+	for _, line := range strings.Split(stripped, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "php_value") {
+			rest := strings.TrimSpace(t[len("php_value"):])
+			if strings.HasPrefix(rest, "auto_prepend_file") { return true }
+		}
+	}
+	return false
+}
+func htaccessExtractOtherPrependLines(content string) []string {
+	out := []string{}
+	stripped := htaccessStripOurBlock(content)
+	for _, line := range strings.Split(stripped, "\n") {
+		t := strings.TrimSpace(line)
+		lower := strings.ToLower(t)
+		if strings.HasPrefix(lower, "php_value") {
+			rest := strings.TrimSpace(lower[len("php_value"):])
+			if strings.HasPrefix(rest, "auto_prepend_file") { out = append(out, t) }
+		}
+	}
+	return out
+}
+func trafficBackupHtaccess() string {
+	ht := trafficHtaccessPath()
+	b, err := os.ReadFile(ht); if err != nil { return "" }
+	if !ensureTrafficDir() { return "" }
+	ts := time.Now().Unix()
+	name := "htaccess_backup_" + strconv.FormatInt(ts, 10)
+	target := filepath.Join(trafficDir(), name)
+	if err := os.WriteFile(target, b, 0600); err != nil { return "" }
+	entries, err := os.ReadDir(trafficDir())
+	if err == nil {
+		existing := []string{}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "htaccess_backup_") { existing = append(existing, filepath.Join(trafficDir(), e.Name())) }
+		}
+		if len(existing) > TrafficMaxBackups {
+			sort.Strings(existing)
+			for i := 0; i < len(existing)-TrafficMaxBackups; i++ { os.Remove(existing[i]) }
+		}
+	}
+	return name
+}
+
+func cmdTrafficStatus() map[string]interface{} {
+	cleanupOldTraffic()
+	hookPath := trafficHookPath()
+	hookInfo, hookErr := os.Lstat(hookPath)
+	hookExists := hookErr == nil && hookInfo.Mode()&os.ModeSymlink == 0 && hookInfo.Mode().IsRegular()
+	ht := trafficHtaccessPath()
+	htContent := ""
+	if b, err := os.ReadFile(ht); err == nil { htContent = string(b) }
+	hasBlock := htaccessHasOurBlock(htContent)
+	hasOther := htaccessHasOtherPrepend(htContent)
+	d := trafficDir()
+	days := []map[string]interface{}{}
+	var totalSize int64
+	var todayCount int
+	todayStr := time.Now().UTC().Format("20060102")
+	fullDays := []string{}
+	if entries, err := os.ReadDir(d); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if len(n) == len("traffic_YYYYMMDD.jsonl") && strings.HasPrefix(n, "traffic_") && strings.HasSuffix(n, ".jsonl") {
+				date := n[len("traffic_"):len("traffic_")+8]
+				full := filepath.Join(d, n)
+				var sz int64
+				if info, err := e.Info(); err == nil { sz = info.Size() }
+				days = append(days, map[string]interface{}{"date": date, "size": sz})
+				totalSize += sz
+				if date == todayStr {
+					if f, err := os.Open(full); err == nil {
+						sc := bufio.NewScanner(f)
+						sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+						for sc.Scan() { if strings.TrimSpace(sc.Text()) != "" { todayCount++ } }
+						f.Close()
+					}
+				}
+			} else if len(n) == len(".traffic_full_YYYYMMDD") && strings.HasPrefix(n, ".traffic_full_") {
+				fullDays = append(fullDays, n[len(".traffic_full_"):])
+			}
+		}
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i]["date"].(string) < days[j]["date"].(string) })
+	return map[string]interface{}{
+		"ok": true,
+		"enabled": hasBlock && hookExists,
+		"htaccess_has_block": hasBlock,
+		"htaccess_has_other_prepend": hasOther,
+		"hook_exists": hookExists,
+		"days": days,
+		"total_size": totalSize,
+		"today_count": todayCount,
+		"full_days": fullDays,
+		"retention_days": TrafficRetentionDays,
+		"runtime_warning": true,
+		"runtime_note": "Traffic tracking uses .htaccess + auto_prepend_file (Apache/PHP). Go runtime itself is not covered unless a PHP site is served from the same root.",
+	}
+}
+
+const trafficHookContent = `<?php
+// QL-Msync Traffic Hook - DO NOT DELETE MANUALLY.
+// This file is automatically created by QL-Msync manager.
+// It is invoked by .htaccess via auto_prepend_file before each PHP request.
+// It records incoming HTTP requests to help analyze traffic and detect DDoS.
+// To disable tracking, use the panel: Server Manager -> Access Log.
+if (!defined('MSYNC_TRAFFIC_HOOK_LOADED')) {
+    define('MSYNC_TRAFFIC_HOOK_LOADED', 1);
+    (function() {
+        try {
+            $trafficDir = __DIR__ . '/.msync_state/traffic';
+            if (!is_dir($trafficDir)) return;
+            $ip = isset($_SERVER['REMOTE_ADDR']) ? (string)$_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+            if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+                $parts = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
+                $ip = trim($parts[0]);
+            }
+            $now = time();
+            $day = gmdate('Ymd', $now); $hour = gmdate('H', $now);
+            $logFile = $trafficDir . '/traffic_' . $day . '.jsonl';
+            if (is_file($logFile)) {
+                $sz = @filesize($logFile);
+                if ($sz !== false && $sz >= 104857600) {
+                    $fullMarker = $trafficDir . '/.traffic_full_' . $day;
+                    if (!is_file($fullMarker)) @touch($fullMarker);
+                    return;
+                }
+            }
+            $cntFile = $trafficDir . '/.cnt_' . md5($ip) . '_' . $day . $hour;
+            $cnt = (int)@file_get_contents($cntFile);
+            if ($cnt >= 1000) return;
+            @file_put_contents($cntFile, (string)($cnt + 1), LOCK_EX);
+            $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string)$_SERVER['HTTP_USER_AGENT'] : '';
+            if (strlen($ua) > 200) $ua = substr($ua, 0, 200);
+            $uri = isset($_SERVER['REQUEST_URI']) ? (string)$_SERVER['REQUEST_URI'] : '';
+            if (strlen($uri) > 500) $uri = substr($uri, 0, 500);
+            $ref = isset($_SERVER['HTTP_REFERER']) ? (string)$_SERVER['HTTP_REFERER'] : '';
+            if (strlen($ref) > 200) $ref = substr($ref, 0, 200);
+            $rec = array('t'=>$now,'ip'=>$ip,'m'=>isset($_SERVER['REQUEST_METHOD'])?(string)$_SERVER['REQUEST_METHOD']:'','u'=>$uri,'ua'=>$ua,'r'=>$ref);
+            $line = json_encode($rec, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($line !== false) @file_put_contents($logFile, $line . "` + "\\n" + `", FILE_APPEND | LOCK_EX);
+        } catch (Throwable $e) {}
+    })();
+}
+`
+
+func cmdTrafficEnable() (interface{}, error) {
+	if !ensureStateDir() { return nil, errors.New("E_STATE") }
+	if !ensureTrafficDir() { return nil, errors.New("E_STATE") }
+	hook := trafficHookPath()
+	if info, err := os.Lstat(hook); err == nil && info.Mode()&os.ModeSymlink != 0 { return nil, errors.New("E_PROTECTED") }
+	if err := os.WriteFile(hook, []byte(trafficHookContent), 0644); err != nil { return nil, errors.New("E_WRITE") }
+
+	ht := trafficHtaccessPath()
+	origContent := ""
+	if b, err := os.ReadFile(ht); err == nil { origContent = string(b) }
+	if htaccessHasOurBlock(origContent) {
+		return map[string]interface{}{"ok": true, "already_enabled": true, "hook_path": hook, "runtime_warning": true, "runtime_note": "Traffic tracking relies on .htaccess + auto_prepend_file; Go runtime not covered."}, nil
+	}
+	if htaccessHasOtherPrepend(origContent) {
+		return map[string]interface{}{"ok": false, "err": "E_HTACCESS_CONFLICT", "conflicts": htaccessExtractOtherPrependLines(origContent)}, nil
+	}
+	backupName := ""
+	if _, err := os.Stat(ht); err == nil { backupName = trafficBackupHtaccess() }
+
+	block := trafficHtaccessBlock()
+	next := origContent
+	if next != "" && !strings.HasSuffix(next, "\n") { next += "\n" }
+	next += "\n\n\n" + block + "\n"
+	if err := os.WriteFile(ht, []byte(next), 0644); err != nil { return nil, errors.New("E_IO") }
+	return map[string]interface{}{"ok": true, "hook_path": hook, "htaccess_appended": true, "backup_name": backupName, "runtime_warning": true, "runtime_note": "Traffic tracking relies on .htaccess + auto_prepend_file; Go runtime not covered."}, nil
+}
+
+func cmdTrafficDisable() (interface{}, error) {
+	ht := trafficHtaccessPath()
+	b, err := os.ReadFile(ht)
+	if err != nil { return map[string]interface{}{"ok": true, "already_disabled": true}, nil }
+	content := string(b)
+	if !htaccessHasOurBlock(content) { return map[string]interface{}{"ok": true, "already_disabled": true}, nil }
+	trafficBackupHtaccess()
+	lines := strings.Split(content, "\n")
+	out := []string{}
+	inBlock := false
+	removedStart := -1
+	for _, ln := range lines {
+		if !inBlock && strings.Contains(ln, TrafficMarkerBegin) { inBlock = true; removedStart = len(out); continue }
+		if inBlock && strings.Contains(ln, TrafficMarkerEnd) { inBlock = false; continue }
+		if inBlock { continue }
+		out = append(out, ln)
+	}
+	if removedStart > 0 {
+		del := 0
+		for removedStart-1 >= 0 && removedStart-1 < len(out) && strings.TrimSpace(out[removedStart-1]) == "" && del < 3 {
+			out = append(out[:removedStart-1], out[removedStart:]...)
+			removedStart--; del++
+		}
+	}
+	if err := os.WriteFile(ht, []byte(strings.Join(out, "\n")), 0644); err != nil { return nil, errors.New("E_IO") }
+	return map[string]interface{}{"ok": true, "block_removed": true}, nil
+}
+
+func trafficNeedDays(fromTs, toTs int64) []string {
+	days := []string{}
+	t := time.Unix(fromTs, 0).UTC()
+	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix()
+	endT := time.Unix(toTs, 0).UTC()
+	end := time.Date(endT.Year(), endT.Month(), endT.Day(), 0, 0, 0, 0, time.UTC).Unix()
+	for cur := start; cur <= end; cur += 86400 {
+		days = append(days, time.Unix(cur, 0).UTC().Format("20060102"))
+	}
+	return days
+}
+
+func cmdTrafficStats(args map[string]interface{}) (interface{}, error) {
+	fromTs := int64(time.Now().Unix()) - 86400
+	if v, ok := args["from_ts"]; ok { if f, ok := v.(float64); ok { fromTs = int64(f) } }
+	toTs := time.Now().Unix()
+	if v, ok := args["to_ts"]; ok { if f, ok := v.(float64); ok { toTs = int64(f) } }
+	if toTs <= fromTs { return nil, errors.New("E_ARG") }
+	if toTs-fromTs > 31*86400 { toTs = fromTs + 31*86400 }
+	granularity := "hour"
+	if g, ok := args["granularity"].(string); ok && g == "day" { granularity = "day" }
+	granSec := int64(3600)
+	if granularity == "day" { granSec = 86400 }
+
+	d := trafficDir()
+	needDays := trafficNeedDays(fromTs, toTs)
+	type file struct { path string; size int64 }
+	files := []file{}
+	for _, day := range needDays {
+		p := filepath.Join(d, "traffic_"+day+".jsonl")
+		if info, err := os.Stat(p); err == nil { files = append(files, file{p, info.Size()}) }
+	}
+	var totalSize int64; for _, f := range files { totalSize += f.size }
+	truncated := false
+	for totalSize > TrafficQueryMaxBytes && len(files) > 1 {
+		old := files[0]; files = files[1:]; totalSize -= old.size; truncated = true
+	}
+	if totalSize > TrafficQueryMaxBytes { truncated = true }
+
+	type bucket struct { count int64; ips map[string]struct{} }
+	points := map[int64]*bucket{}
+	var scanned, grandTotal int64
+	allIps := map[string]struct{}{}
+	stopAll := false
+	for _, f := range files {
+		if stopAll { break }
+		fh, err := os.Open(f.path); if err != nil { continue }
+		sc := bufio.NewScanner(fh); sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Bytes()
+			scanned += int64(len(line)) + 1
+			if scanned > TrafficQueryMaxBytes { truncated = true; stopAll = true; break }
+			ln := strings.TrimSpace(string(line))
+			if ln == "" { continue }
+			var rec map[string]interface{}
+			if err := json.Unmarshal([]byte(ln), &rec); err != nil { continue }
+			tv, ok := rec["t"]; if !ok { continue }
+			tf, ok := tv.(float64); if !ok { continue }
+			ts := int64(tf)
+			if ts < fromTs || ts > toTs { continue }
+			b := (ts / granSec) * granSec
+			pt, ok := points[b]; if !ok { pt = &bucket{ips: map[string]struct{}{}}; points[b] = pt }
+			pt.count++
+			if ipv, ok := rec["ip"].(string); ok && ipv != "" { pt.ips[ipv] = struct{}{}; allIps[ipv] = struct{}{} }
+			grandTotal++
+		}
+		fh.Close()
+	}
+
+	keys := make([]int64, 0, len(points))
+	for k := range points { keys = append(keys, k) }
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	outPoints := []map[string]interface{}{}
+	for _, k := range keys {
+		v := points[k]
+		tm := time.Unix(k, 0).UTC()
+		var label string
+		if granularity == "day" { label = tm.Format("2006-01-02") } else { label = tm.Format("01-02 15:04") }
+		outPoints = append(outPoints, map[string]interface{}{"t": k, "label": label, "count": v.count, "unique_ips": len(v.ips)})
+	}
+	return map[string]interface{}{"ok": true, "points": outPoints, "total": grandTotal, "unique_ips_total": len(allIps), "scanned_bytes": scanned, "truncated": truncated, "from_ts": fromTs, "to_ts": toTs, "granularity": granularity}, nil
+}
+
+func cmdTrafficQuery(args map[string]interface{}) (interface{}, error) {
+	fromTs := int64(time.Now().Unix()) - 86400
+	if v, ok := args["from_ts"]; ok { if f, ok := v.(float64); ok { fromTs = int64(f) } }
+	toTs := time.Now().Unix()
+	if v, ok := args["to_ts"]; ok { if f, ok := v.(float64); ok { toTs = int64(f) } }
+	if toTs <= fromTs { return nil, errors.New("E_ARG") }
+	if toTs-fromTs > 31*86400 { toTs = fromTs + 31*86400 }
+	filterIp, _ := args["ip"].(string)
+	filterIp = strings.ToLower(strings.TrimSpace(filterIp))
+	filterPath, _ := args["path"].(string)
+	filterPath = strings.ToLower(strings.TrimSpace(filterPath))
+	limit := 200
+	if v, ok := args["limit"]; ok { if f, ok := v.(float64); ok { limit = int(f) } }
+	if limit <= 0 { limit = 200 }
+	if limit > TrafficQueryMaxRecords { limit = TrafficQueryMaxRecords }
+	offset := 0
+	if v, ok := args["offset"]; ok { if f, ok := v.(float64); ok { offset = int(f) } }
+	if offset < 0 { offset = 0 }
+
+	d := trafficDir()
+	records := []map[string]interface{}{}
+	var matched, scanned int64
+	truncated := false
+	needDays := trafficNeedDays(fromTs, toTs)
+	type file struct { path string; size int64 }
+	files := []file{}
+	for _, day := range needDays {
+		p := filepath.Join(d, "traffic_"+day+".jsonl")
+		if info, err := os.Stat(p); err == nil { files = append(files, file{p, info.Size()}) }
+	}
+	var totalSize int64; for _, f := range files { totalSize += f.size }
+	for totalSize > TrafficQueryMaxBytes && len(files) > 1 {
+		old := files[0]; files = files[1:]; totalSize -= old.size; truncated = true
+	}
+	if totalSize > TrafficQueryMaxBytes { truncated = true }
+
+	stopAll := false
+	for _, f := range files {
+		if stopAll { break }
+		fh, err := os.Open(f.path); if err != nil { continue }
+		sc := bufio.NewScanner(fh); sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Bytes()
+			scanned += int64(len(line)) + 1
+			if scanned > TrafficQueryMaxBytes { truncated = true; stopAll = true; break }
+			ln := strings.TrimSpace(string(line))
+			if ln == "" { continue }
+			var rec map[string]interface{}
+			if err := json.Unmarshal([]byte(ln), &rec); err != nil { continue }
+			tv, ok := rec["t"]; if !ok { continue }
+			tf, ok := tv.(float64); if !ok { continue }
+			ts := int64(tf)
+			if ts < fromTs || ts > toTs { continue }
+			rip, _ := rec["ip"].(string)
+			ru, _ := rec["u"].(string)
+			if filterIp != "" && !strings.Contains(strings.ToLower(rip), filterIp) { continue }
+			if filterPath != "" && !strings.Contains(strings.ToLower(ru), filterPath) { continue }
+			matched++
+			if matched <= int64(offset) { continue }
+			if len(records) >= limit { continue }
+			rm, _ := rec["m"].(string)
+			rua, _ := rec["ua"].(string)
+			rr, _ := rec["r"].(string)
+			records = append(records, map[string]interface{}{"t": ts, "ip": rip, "m": rm, "u": ru, "ua": rua, "r": rr})
+		}
+		fh.Close()
+	}
+	return map[string]interface{}{"ok": true, "records": records, "total": matched, "truncated": truncated, "scanned_bytes": scanned}, nil
+}
+
+/* ---------------- 守护进程检测 + 自删除 / 自重启 ---------------- */
+func detectDaemon() string {
+	if os.Getenv("PM2_HOME") != "" || os.Getenv("pm_id") != "" || os.Getenv("NODE_APP_INSTANCE") != "" { return "pm2" }
+	if os.Getenv("INVOCATION_ID") != "" || os.Getenv("JOURNAL_STREAM") != "" { return "systemd" }
+	if os.Getenv("SUPERVISOR_ENABLED") != "" || os.Getenv("SUPERVISOR_GROUP_NAME") != "" { return "supervisor" }
+	return ""
+}
+
+// Go 走方案 3：不支持自更新，相关命令统一返回 E_UNSUPPORTED；但支持自删除 / 自重启
+func cmdSelfBackup(args map[string]interface{}) (interface{}, error)   { return nil, errors.New("E_UNSUPPORTED") }
+func cmdSelfUpdate(args map[string]interface{}) (interface{}, error)   { return nil, errors.New("E_UNSUPPORTED") }
+func cmdRestoreBackup(args map[string]interface{}) (interface{}, error) { return nil, errors.New("E_UNSUPPORTED") }
+func cmdCleanupBackup(args map[string]interface{}) (interface{}, error) { return nil, errors.New("E_UNSUPPORTED") }
+
+func shutdownServerAsync() {
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		if serverRef != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			serverRef.Shutdown(ctx)
+		}
+	}()
+}
+
+func cmdSelfDelete(args map[string]interface{}) (interface{}, error) {
+	selfPath, err := os.Executable()
+	if err != nil { return nil, errors.New("E_SELF") }
+	if real, err := filepath.EvalSymlinks(selfPath); err == nil { selfPath = real }
+	adminReal, err := filepath.EvalSymlinks(adminDir)
+	if err != nil { adminReal = adminDir }
+	if filepath.Dir(selfPath) != adminReal { return nil, errors.New("E_PATH") }
+	if d := detectDaemon(); d != "" { return nil, errors.New("E_DAEMON_PRESENT") }
+	hookPath := filepath.Join(adminReal, TrafficHookBasename)
+	shutdownServerAsync()
+	go func() {
+		time.Sleep(2000 * time.Millisecond)
+		os.Remove(hookPath)
+		os.Remove(selfPath)
+		os.Exit(0)
+	}()
+	return map[string]interface{}{"ok": true, "deleted": true, "note": "管理二进制与流量 hook 脚本将在响应完成后删除，进程将退出"}, nil
+}
+func cmdSelfDeleteDir(args map[string]interface{}) (interface{}, error) {
+	selfPath, err := os.Executable()
+	if err != nil { return nil, errors.New("E_SELF") }
+	if real, err := filepath.EvalSymlinks(selfPath); err == nil { selfPath = real }
+	adminReal, err := filepath.EvalSymlinks(adminDir)
+	if err != nil { adminReal = adminDir }
+	if filepath.Dir(selfPath) != adminReal { return nil, errors.New("E_PATH") }
+	if d := detectDaemon(); d != "" { return nil, errors.New("E_DAEMON_PRESENT") }
+	shutdownServerAsync()
+	go func() {
+		time.Sleep(2000 * time.Millisecond)
+		entries, err := os.ReadDir(adminReal)
+		if err == nil {
+			for _, e := range entries {
+				full := filepath.Join(adminReal, e.Name())
+				info, err := os.Lstat(full); if err != nil { continue }
+				if info.Mode()&os.ModeSymlink != 0 { os.Remove(full); continue }
+				if info.IsDir() { selfRrmdir(full, adminReal) } else { os.Remove(full) }
+			}
+		}
+		os.Remove(selfPath)
+		os.Remove(adminReal)
+		os.Exit(0)
+	}()
+	return map[string]interface{}{"ok": true, "deleted": true, "note": "管理目录将在响应完成后递归删除，进程将退出"}, nil
+}
+
+/* ---------------- dispatch ---------------- */
+var auditCmds = map[string]bool{
+	"write": true, "delete": true, "delete_multi": true, "rename": true, "mkdir": true, "copy": true, "move": true,
+	"zip": true, "zip_multi": true, "zip_delete": true, "tmp_cleanup": true, "sys_tmp_cleanup": true,
+	"self_delete": true, "self_delete_dir": true, "traffic_enable": true, "traffic_disable": true,
+}
+
+func dispatch(cmd string, args map[string]interface{}) (interface{}, error) {
+	var result interface{}
+	var derr error
+	switch cmd {
+	case "ping": result, derr = cmdPing(), nil
+	case "list": result, derr = cmdList(args)
+	case "stat": result, derr = cmdStat(args)
+	case "read": result, derr = cmdRead(args)
+	case "read_chunk": result, derr = cmdReadChunk(args)
+	case "write": result, derr = cmdWrite(args)
+	case "mkdir": result, derr = cmdMkdir(args)
+	case "delete": result, derr = cmdDelete(args)
+	case "delete_multi": result, derr = cmdDeleteMulti(args)
+	case "rename": result, derr = cmdRename(args)
+	case "copy": result, derr = cmdCopy(args)
+	case "move": result, derr = cmdMove(args)
+	case "tree": result, derr = cmdTree(args)
+	case "zip": result, derr = cmdZip(args)
+	case "zip_multi": result, derr = cmdZipMulti(args)
+	case "zip_read": result, derr = cmdZipRead(args)
+	case "zip_delete": result, derr = cmdZipDelete(args)
+	case "tmp_info": result, derr = cmdTmpInfo(args)
+	case "tmp_cleanup": result, derr = cmdTmpCleanup(args)
+	case "sys_tmp_scan": result, derr = cmdSysTmpScan(args)
+	case "sys_tmp_cleanup": result, derr = cmdSysTmpCleanup(args)
+	case "audit_list": result, derr = cmdAuditList(args)
+	case "audit_read": result, derr = cmdAuditRead(args)
+	case "traffic_status": result, derr = cmdTrafficStatus(), nil
+	case "traffic_enable": result, derr = cmdTrafficEnable()
+	case "traffic_disable": result, derr = cmdTrafficDisable()
+	case "traffic_stats": result, derr = cmdTrafficStats(args)
+	case "traffic_query": result, derr = cmdTrafficQuery(args)
+	case "self_backup": result, derr = cmdSelfBackup(args)
+	case "self_update": result, derr = cmdSelfUpdate(args)
+	case "restore_backup": result, derr = cmdRestoreBackup(args)
+	case "cleanup_backup": result, derr = cmdCleanupBackup(args)
+	case "self_delete": result, derr = cmdSelfDelete(args)
+	case "self_delete_dir": result, derr = cmdSelfDeleteDir(args)
+	default: derr = errors.New("E_CMD")
+	}
+	if auditCmds[cmd] {
+		data := map[string]interface{}{"cmd": cmd}
+		if derr != nil { data["ok"] = 0; data["err"] = derr.Error() } else { data["ok"] = 1 }
+		for _, k := range []string{"path", "from", "to", "name", "handle"} {
+			if v, ok := args[k]; ok && v != nil { data[k] = v }
+		}
+		if raw, ok := args["paths"].([]interface{}); ok { data["count"] = len(raw) }
+		if raw, ok := args["items"].([]interface{}); ok { data["count"] = len(raw) }
+		auditEvent("CMD", data)
+	}
+	return result, derr
+}
+
+func randHex(n int) string {
+	b := make([]byte, n); io.ReadFull(rand.Reader, b)
+	const hx = "0123456789abcdef"
+	out := make([]byte, n*2)
+	for i, c := range b { out[i*2] = hx[c>>4]; out[i*2+1] = hx[c&0xf] }
+	return string(out)
+}
+
+func main() {
+	exe, err := os.Executable(); if err != nil { fmt.Fprintln(os.Stderr, "exec:", err); os.Exit(1) }
+	adminDir = filepath.Dir(exe); rootDir = filepath.Dir(adminDir)
+	if r, err := filepath.EvalSymlinks(adminDir); err == nil { adminDir = r }
+	if r, err := filepath.EvalSymlinks(rootDir); err == nil { rootDir = r }
+	key, err := base64.StdEncoding.DecodeString(MgrKeyB64)
+	if err != nil || len(key) != 32 { fmt.Fprintln(os.Stderr, "invalid key"); os.Exit(1) }
+	kInner = hkdfSha256(key, []byte("msync/inner"), 32)
+	kOuter = hkdfSha256(key, []byte("msync/outer"), 32)
+	kMac = hkdfSha256(key, []byte("msync/mac"), 32)
+	stateDir = filepath.Join(adminDir, ".msync_state")
+	msyncTempDir = filepath.Join(adminDir, ".msync_temp")
+	if !ensureStateDir() { fmt.Fprintln(os.Stderr, "cannot prepare state dir"); os.Exit(1) }
+	if !ensureMsyncTempDir() { fmt.Fprintln(os.Stderr, "cannot prepare temp dir"); os.Exit(1) }
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		if serverRef != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			serverRef.Shutdown(ctx)
+		}
+		os.Exit(0)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin"); if origin == "" { origin = "*" }
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.Method == "OPTIONS" { w.WriteHeader(204); return }
+		if r.Method != "POST" { w.WriteHeader(405); return }
+
+		// ---------- 未认证请求限速（入口只读检查，防审计压制） ----------
+		realIp := getRealIP(r)
+		if !unauthGate(realIp) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(429)
+			return
+		}
+		respond429 := func() {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(429)
+		}
+
+		if r.ContentLength > MaxBody {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("AUTH_FAIL", map[string]interface{}{"reason": "body_too_large", "len": r.ContentLength})
+			w.WriteHeader(413); return
+		}
+		if r.ContentLength <= 0 {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(400); return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, MaxBody+1))
+		if err != nil || len(body) > MaxBody {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(413); return
+		}
+		var env Envelope; if err := json.Unmarshal(body, &env); err != nil {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(400); return
+		}
+		n, e1 := base64.StdEncoding.DecodeString(env.N)
+		d, e2 := base64.StdEncoding.DecodeString(env.D)
+		m, e3 := base64.StdEncoding.DecodeString(env.M)
+		if e1 != nil || e2 != nil || e3 != nil || len(n) != 12 {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(400); return
+		}
+		macData := append(append([]byte{}, n...), d...)
+		mac := hmac.New(sha256.New, kMac); mac.Write(macData); expect := mac.Sum(nil)
+		if !hmac.Equal(expect, m) {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("AUTH_FAIL", map[string]interface{}{"reason": "mac"})
+			w.WriteHeader(403); return
+		}
+		outer := aesDec(kOuter, n, d)
+		if outer == nil || len(outer) < 28 {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("AUTH_FAIL", map[string]interface{}{"reason": "outer"})
+			w.WriteHeader(403); return
+		}
+		inner := aesDec(kInner, outer[:12], outer[12:])
+		if inner == nil {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("AUTH_FAIL", map[string]interface{}{"reason": "inner"})
+			w.WriteHeader(403); return
+		}
+		var req InnerReq; if err := json.Unmarshal(inner, &req); err != nil {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(400); return
+		}
+		if req.Cmd == "" || req.Rid == "" {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			w.WriteHeader(400); return
+		}
+		now := time.Now().Unix()
+		if req.Ts < now-RequestMaxAge || req.Ts > now+FutureTsTolerance {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("TIME_FAIL", map[string]interface{}{"cmd": req.Cmd, "ts": req.Ts, "now": now})
+			sendEncrypted(w, InnerResp{E: "E_TIME"}); return
+		}
+		if !checkRid(req.Rid, req.Ts) {
+			if !recordUnauthFailure(realIp) { respond429(); return }
+			auditEvent("REPLAY", map[string]interface{}{"cmd": req.Cmd, "rid": req.Rid})
+			sendEncrypted(w, InnerResp{E: "E_REPLAY"}); return
+		}
+		if !checkRate(realIp) {
+			auditEvent("RATE_FAIL", map[string]interface{}{"cmd": req.Cmd})
+			sendEncrypted(w, InnerResp{E: "E_RATE"}); return
+		}
+		// 认证成功：清零未认证失败计数
+		clearUnauthCount(realIp)
+
+		cleanupStateIfNeeded()
+		cleanupMsyncTempIfNeeded()
+		cleanupOldTraffic()
+		if req.Args == nil { req.Args = map[string]interface{}{} }
+		result, derr := dispatch(req.Cmd, req.Args)
+		if derr != nil {
+			code := derr.Error()
+			if !strings.HasPrefix(code, "E_") { code = "E_SERVER" }
+			sendEncrypted(w, InnerResp{E: code}); return
+		}
+		sendEncrypted(w, InnerResp{R: result})
+	})
+
+	serverRef = &http.Server{Addr: ListenAddr, Handler: mux}
+	fmt.Printf("[QL-Msync Go v%d] http://%s\n  admin: %s\n  root : %s\n", MgrVersion, ListenAddr, adminDir, rootDir)
+	if err := serverRef.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintln(os.Stderr, "listen:", err); os.Exit(1)
+	}
+}

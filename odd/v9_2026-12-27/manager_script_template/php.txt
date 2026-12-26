@@ -1,0 +1,1777 @@
+<?php
+@ini_set('display_errors','0'); @ini_set('log_errors','0'); error_reporting(0);
+define('MGR_KEY_B64', '{{KEY_B64}}');
+define('ALLOW_MANAGE_ADMIN', false);
+define('MAX_BODY', 25 * 1024 * 1024);
+define('MAX_READ_SIZE', 2 * 1024 * 1024);
+define('MAX_UPDATE_SIZE', 300 * 1024);
+define('MAX_APPEND_READ', 100 * 1024 * 1024);
+define('RATE_LIMIT_PER_MIN', 2000);
+define('REQUEST_MAX_AGE', 300);
+define('MGR_VERSION', 9);
+define('TMP_SIZE_LIMIT', 5 * 1024 * 1024);
+define('TMP_CHECK_INTERVAL', 60);
+define('FUTURE_TS_TOLERANCE', 30);
+define('AUDIT_MAX_DAYS', 10);
+define('AUDIT_DAILY_LIMIT', 10 * 1024 * 1024);
+define('AUDIT_READ_CHUNK', 256 * 1024);
+define('RIDS_MAX_ENTRIES', 10000);
+define('RATE_FILES_MAX', 1000);
+define('SYSTMP_MAX_ENTRIES', 100000);
+define('SYSTMP_MAX_SECONDS', 30);
+define('TREE_HASH_MAX_BYTES', 1024 * 1024 * 1024);
+define('TREE_HASH_MAX_FILES', 50000);
+define('ZIP_MULTI_MAX_PATHS', 1000);
+define('DELETE_MULTI_MAX_PATHS', 1000);
+define('UNAUTH_RATE_PER_MIN', 30);
+define('UNAUTH_FILES_MAX', 10000);
+define('TRAFFIC_RETENTION_DAYS', 30);
+define('TRAFFIC_DAILY_SIZE_LIMIT', 100 * 1024 * 1024);
+define('TRAFFIC_PER_IP_HOURLY', 1000);
+define('TRAFFIC_QUERY_MAX_BYTES', 200 * 1024 * 1024);
+define('TRAFFIC_QUERY_MAX_RECORDS', 5000);
+define('TRAFFIC_MAX_BACKUPS', 5);
+define('TRAFFIC_CNT_FILES_MAX', 50000);
+define('TRAFFIC_HOOK_BASENAME', '.msync_traffic_hook.php');
+define('TRAFFIC_MARKER_BEGIN', '# ===== QL-Msync Traffic Tracking BEGIN =====');
+define('TRAFFIC_MARKER_END', '# ===== QL-Msync Traffic Tracking END =====');
+
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: no-referrer');
+$__origin = isset($_SERVER['HTTP_ORIGIN']) ? $_SERVER['HTTP_ORIGIN'] : '';
+header('Access-Control-Allow-Origin: ' . ($__origin === '' ? '*' : $__origin));
+header('Access-Control-Allow-Methods: POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type');
+header('Access-Control-Max-Age: 600');
+header('Vary: Origin');
+
+if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(204); exit; }
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') { http_response_code(405); exit; }
+
+$__admin = realpath(__DIR__); if ($__admin === false) $__admin = __DIR__;
+$__root  = realpath(dirname(__DIR__)); if ($__root === false) $__root = dirname(__DIR__);
+define('ADMIN_DIR', $__admin);
+define('ROOT_DIR', $__root);
+define('STATE_DIR', $__admin . DIRECTORY_SEPARATOR . '.msync_state');
+define('MSYNC_TEMP_DIR', $__admin . DIRECTORY_SEPARATOR . '.msync_temp');
+
+/* ============================================================ 加密 */
+function hkdf_sha256($ikm, $info, $len = 32) {
+    if (function_exists('hash_hkdf')) return hash_hkdf('sha256', $ikm, $len, $info);
+    $prk = hash_hmac('sha256', $ikm, str_repeat("\0", 32), true);
+    $t = ''; $okm = ''; $i = 1;
+    while (strlen($okm) < $len) { $t = hash_hmac('sha256', $t . $info . chr($i), $prk, true); $okm .= $t; $i++; }
+    return substr($okm, 0, $len);
+}
+function k_inner() { return hkdf_sha256(base64_decode(MGR_KEY_B64), 'msync/inner'); }
+function k_outer() { return hkdf_sha256(base64_decode(MGR_KEY_B64), 'msync/outer'); }
+function k_mac()   { return hkdf_sha256(base64_decode(MGR_KEY_B64), 'msync/mac'); }
+function aes_enc($key, $nonce, $plain) { $tag = ''; $ct = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag, '', 16); return $ct === false ? false : ($ct . $tag); }
+function aes_dec($key, $nonce, $data) { if (!is_string($data) || strlen($data) < 16) return false; $tag = substr($data, -16); $ct = substr($data, 0, -16); return openssl_decrypt($ct, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag); }
+
+function send_encrypted($data) {
+    $plain = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $in_n = random_bytes(12); $in_c = aes_enc(k_inner(), $in_n, $plain);
+    if ($in_c === false) { http_response_code(500); exit; }
+    $out_plain = $in_n . $in_c;
+    $out_n = random_bytes(12); $out_c = aes_enc(k_outer(), $out_n, $out_plain);
+    if ($out_c === false) { http_response_code(500); exit; }
+    $mac = hash_hmac('sha256', $out_n . $out_c, k_mac(), true);
+    header('Content-Type: application/json');
+    echo json_encode(array('n'=>base64_encode($out_n),'d'=>base64_encode($out_c),'m'=>base64_encode($mac)));
+    exit;
+}
+function fail($code) { send_encrypted(array('e' => $code)); }
+
+/* ============================================================ STATE_DIR / MSYNC_TEMP_DIR */
+function ensure_state_dir() {
+    if (is_link(STATE_DIR)) return false;
+    if (!file_exists(STATE_DIR)) {
+        if (!@mkdir(STATE_DIR, 0700, true)) return false;
+        @file_put_contents(STATE_DIR . '/index.html', '');
+        @file_put_contents(STATE_DIR . '/.htaccess', "Require all denied\nDeny from all\n");
+        @chmod(STATE_DIR, 0700);
+        return true;
+    }
+    if (!is_dir(STATE_DIR)) return false;
+    $st = @stat(STATE_DIR);
+    if ($st === false) return false;
+    if (function_exists('posix_getuid')) { if ((int)$st['uid'] !== posix_getuid()) return false; }
+    if (($st['mode'] & 0077) !== 0) return false;
+    return true;
+}
+function ensure_msync_temp_dir() {
+    if (is_link(MSYNC_TEMP_DIR)) return false;
+    if (!file_exists(MSYNC_TEMP_DIR)) {
+        if (!@mkdir(MSYNC_TEMP_DIR, 0700, true)) return false;
+        @file_put_contents(MSYNC_TEMP_DIR . '/index.html', '');
+        @file_put_contents(MSYNC_TEMP_DIR . '/.htaccess', "Require all denied\nDeny from all\n");
+        @chmod(MSYNC_TEMP_DIR, 0700);
+        return true;
+    }
+    if (!is_dir(MSYNC_TEMP_DIR)) return false;
+    $st = @stat(MSYNC_TEMP_DIR);
+    if ($st === false) return false;
+    if (function_exists('posix_getuid')) { if ((int)$st['uid'] !== posix_getuid()) return false; }
+    if (($st['mode'] & 0077) !== 0) return false;
+    return true;
+}
+
+/* ---------------- 安全文件读写：lstat + fopen + fstat 防 TOCTOU ---------------- */
+function safe_open_read($abs, $maxBytes = 0) {
+    $lstat = @lstat($abs);
+    if ($lstat === false) throw new Exception('E_NOENT');
+    if (($lstat['mode'] & 0170000) === 0120000) throw new Exception('E_PROTECTED');
+    if (($lstat['mode'] & 0170000) !== 0100000) throw new Exception('E_NOFILE');
+    if ($maxBytes > 0 && (int)$lstat['size'] > $maxBytes) throw new Exception('E_TOOBIG');
+    $real = @realpath($abs);
+    if ($real === false || !path_inside($real, ROOT_DIR)) throw new Exception('E_PATH');
+    $fp = @fopen($real, 'rb');
+    if (!$fp) throw new Exception('E_IO');
+    $fstat = @fstat($fp);
+    if ($fstat === false || (int)$fstat['dev'] !== (int)$lstat['dev'] || (int)$fstat['ino'] !== (int)$lstat['ino']) {
+        @fclose($fp);
+        throw new Exception('E_PROTECTED');
+    }
+    return array($fp, (int)$fstat['size']);
+}
+function safe_open_append($abs) {
+    $lstat = @lstat($abs);
+    if ($lstat === false) throw new Exception('E_NOENT');
+    if (($lstat['mode'] & 0170000) === 0120000) throw new Exception('E_PROTECTED');
+    if (($lstat['mode'] & 0170000) !== 0100000) throw new Exception('E_ISDIR');
+    $real = @realpath($abs);
+    if ($real === false || !path_inside($real, ROOT_DIR)) throw new Exception('E_PATH');
+    $fp = @fopen($real, 'ab');
+    if (!$fp) throw new Exception('E_IO');
+    $fstat = @fstat($fp);
+    if ($fstat === false || (int)$fstat['dev'] !== (int)$lstat['dev'] || (int)$fstat['ino'] !== (int)$lstat['ino']) {
+        @fclose($fp);
+        throw new Exception('E_PROTECTED');
+    }
+    return $fp;
+}
+
+/* ---------------- .msync_state 懒清理 ---------------- */
+function state_dir_size_tmp_only() {
+    if (!is_dir(STATE_DIR)) return 0;
+    $total = 0;
+    $entries = @scandir(STATE_DIR);
+    if (!is_array($entries)) return 0;
+    foreach ($entries as $f) {
+        if ($f === '.' || $f === '..') continue;
+        if (strpos($f, 'audit_') === 0) continue;
+        if ($f === 'rids.json' || $f === '.lastcheck' || $f === 'index.html' || $f === '.htaccess') continue;
+        if ($f === 'rids.lock' || $f === 'r.lock' || $f === 'selfupdate.lock' || $f === 'u.lock') continue;
+        if (strpos($f, 'manager_backup_') === 0) continue;
+        if (strpos($f, 'self_update_prev_') === 0) continue;
+        if (preg_match('/^u_[a-f0-9]+\.json$/', $f)) continue;
+        if (strpos($f, '.unauth_limit_notified_') === 0) continue;
+        $full = STATE_DIR . '/' . $f;
+        if (is_file($full)) $total += (int)@filesize($full);
+    }
+    return $total;
+}
+function cleanup_state_if_needed() {
+    if (!is_dir(STATE_DIR)) return;
+    $markFile = STATE_DIR . '/.lastcheck';
+    $now = time();
+    if (is_file($markFile)) {
+        $last = @filemtime($markFile);
+        if ($last !== false && $now - $last < TMP_CHECK_INTERVAL) return;
+    }
+    @touch($markFile);
+    if (state_dir_size_tmp_only() <= TMP_SIZE_LIMIT) return;
+    foreach ((glob(STATE_DIR . '/r_*.json') ?: array()) as $f) @unlink($f);
+}
+
+/* ---------------- .msync_temp 全清 ---------------- */
+function msync_temp_size() {
+    if (!is_dir(MSYNC_TEMP_DIR)) return 0;
+    $total = 0;
+    $entries = @scandir(MSYNC_TEMP_DIR);
+    if (!is_array($entries)) return 0;
+    foreach ($entries as $f) {
+        if ($f === '.' || $f === '..') continue;
+        if ($f === '.lastcheck' || $f === 'index.html' || $f === '.htaccess') continue;
+        $full = MSYNC_TEMP_DIR . '/' . $f;
+        if (is_file($full) && !is_link($full)) $total += (int)@filesize($full);
+    }
+    return $total;
+}
+function cleanup_msync_temp_all($remove_dir = false) {
+    $deleted = 0; $freed = 0;
+    if (!is_dir(MSYNC_TEMP_DIR)) return array('deleted' => 0, 'freed' => 0);
+    $entries = @scandir(MSYNC_TEMP_DIR) ?: array();
+    foreach ($entries as $f) {
+        if ($f === '.' || $f === '..') continue;
+        if ($f === 'index.html' || $f === '.htaccess') continue;
+        $full = MSYNC_TEMP_DIR . '/' . $f;
+        if (is_link($full)) { @unlink($full); continue; }
+        if (is_file($full)) {
+            $sz = (int)@filesize($full);
+            if (@unlink($full)) { $deleted++; $freed += $sz; }
+        }
+    }
+    if ($remove_dir) {
+        $entries = @scandir(MSYNC_TEMP_DIR) ?: array();
+        foreach ($entries as $f) {
+            if ($f === '.' || $f === '..') continue;
+            $full = MSYNC_TEMP_DIR . '/' . $f;
+            if (is_dir($full) && !is_link($full)) { try { rrmdir($full); } catch (Throwable $e) {} }
+        }
+        @unlink(MSYNC_TEMP_DIR . '/index.html');
+        @unlink(MSYNC_TEMP_DIR . '/.htaccess');
+        @rmdir(MSYNC_TEMP_DIR);
+    }
+    return array('deleted' => $deleted, 'freed' => $freed);
+}
+function cleanup_msync_temp_if_needed() {
+    if (!is_dir(MSYNC_TEMP_DIR)) return;
+    $mark = MSYNC_TEMP_DIR . '/.lastcheck';
+    $now = time();
+    if (is_file($mark)) {
+        $last = @filemtime($mark);
+        if ($last !== false && $now - $last < TMP_CHECK_INTERVAL) return;
+    }
+    @touch($mark);
+    if (msync_temp_size() <= TMP_SIZE_LIMIT) return;
+    cleanup_msync_temp_all(false);
+}
+
+/* ============================================================ 审计 */
+function cleanup_old_audit() {
+    if (!is_dir(STATE_DIR)) return;
+    $files = glob(STATE_DIR . '/audit_*.log') ?: array();
+    if (count($files) > AUDIT_MAX_DAYS) {
+        sort($files);
+        $excess = count($files) - AUDIT_MAX_DAYS;
+        for ($i = 0; $i < $excess; $i++) @unlink($files[$i]);
+    }
+    $markers = glob(STATE_DIR . '/.unauth_limit_notified_*') ?: array();
+    if (count($markers) > AUDIT_MAX_DAYS) {
+        sort($markers);
+        $excess = count($markers) - AUDIT_MAX_DAYS;
+        for ($i = 0; $i < $excess; $i++) @unlink($markers[$i]);
+    }
+}
+function audit_event($event, $data = array()) {
+    if (!ensure_state_dir()) return;
+    $date = date('Ymd');
+    $log = STATE_DIR . '/audit_' . $date . '.log';
+    if (is_file($log) && (int)@filesize($log) >= AUDIT_DAILY_LIMIT) {
+        $marker = STATE_DIR . '/.audit_full_' . $date;
+        if (!is_file($marker)) { @touch($marker); @file_put_contents($log, "[AUDIT DAILY LIMIT REACHED]\n", FILE_APPEND | LOCK_EX); }
+        return;
+    }
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '-';
+    $parts = array('ts=' . date('c'), 'ip=' . $ip, 'ev=' . $event);
+    foreach ($data as $k => $v) {
+        $s = str_replace(array(' ', "\n", "\r", "\t"), '_', (string)$v);
+        if (strlen($s) > 200) $s = substr($s, 0, 200);
+        $parts[] = $k . '=' . $s;
+    }
+    @file_put_contents($log, implode(' ', $parts) . "\n", FILE_APPEND | LOCK_EX);
+    cleanup_old_audit();
+}
+
+/* ============================================================ 防重放 / 限速 */
+function check_rid($rid, $reqTs) {
+    if (!is_string($rid) || !preg_match('/^[a-f0-9]{32}$/', $rid)) return false;
+    if (!ensure_state_dir()) return true;
+    $lockf = STATE_DIR . '/rids.lock'; $fp = @fopen($lockf, 'c'); if (!$fp) return true;
+    @flock($fp, LOCK_EX);
+    try {
+        $file = STATE_DIR . '/rids.json'; $data = array();
+        if (is_file($file)) { $tmp = json_decode((string)@file_get_contents($file), true); if (is_array($tmp)) $data = $tmp; }
+        $now = time();
+        $expiry = max($now, (int)$reqTs) + REQUEST_MAX_AGE + 60;
+        $keep = array();
+        foreach ($data as $k => $v) if (is_int($v) && $v > $now) $keep[$k] = $v;
+        if (isset($keep[$rid])) { @flock($fp, LOCK_UN); @fclose($fp); return false; }
+        $keep[$rid] = $expiry;
+        if (count($keep) > RIDS_MAX_ENTRIES) { asort($keep); $keep = array_slice($keep, -RIDS_MAX_ENTRIES, null, true); }
+        @file_put_contents($file, json_encode($keep));
+        @flock($fp, LOCK_UN); @fclose($fp);
+        return true;
+    } catch (Throwable $e) { @flock($fp, LOCK_UN); @fclose($fp); return true; }
+}
+function get_real_ip() {
+    $remote = isset($_SERVER['REMOTE_ADDR']) ? (string)$_SERVER['REMOTE_ADDR'] : '';
+    $isLoopback = ($remote === '127.0.0.1' || $remote === '::1' || $remote === 'localhost'
+        || (strpos($remote, '127.') === 0) || (strpos($remote, '::ffff:127.') === 0));
+    if ($isLoopback) {
+        if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
+            $ip = trim((string)$_SERVER['HTTP_X_REAL_IP']);
+            if (filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+        }
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $parts = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
+            for ($i = count($parts) - 1; $i >= 0; $i--) {
+                $ip = trim($parts[$i]);
+                if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+            }
+        }
+    }
+    return $remote !== '' ? $remote : '0.0.0.0';
+}
+function check_rate() {
+    if (!ensure_state_dir()) return true;
+    $ip = get_real_ip();
+    $file = STATE_DIR . '/r_' . hash('sha256', $ip) . '.json';
+    $lockf = STATE_DIR . '/r.lock'; $fp = @fopen($lockf, 'c'); if (!$fp) return true;
+    @flock($fp, LOCK_EX);
+    try {
+        $now = time(); $d = array('t' => $now, 'n' => 0);
+        if (is_file($file)) { $tmp = json_decode((string)@file_get_contents($file), true); if (is_array($tmp) && isset($tmp['t'], $tmp['n'])) $d = $tmp; }
+        if ($now - (int)$d['t'] >= 60) $d = array('t' => $now, 'n' => 0);
+        $d['n'] = (int)$d['n'] + 1;
+        $ok = $d['n'] <= RATE_LIMIT_PER_MIN;
+        @file_put_contents($file, json_encode($d));
+        $files = glob(STATE_DIR . '/r_*.json') ?: array();
+        if (count($files) > RATE_FILES_MAX) {
+            $byTime = array();
+            foreach ($files as $f) { $mt = @filemtime($f); $byTime[$f] = $mt === false ? 0 : $mt; }
+            asort($byTime);
+            $excess = count($files) - RATE_FILES_MAX;
+            $i = 0;
+            foreach ($byTime as $f => $_) { if ($i++ >= $excess) break; @unlink($f); }
+        }
+        @flock($fp, LOCK_UN); @fclose($fp);
+        return $ok;
+    } catch (Throwable $e) { @flock($fp, LOCK_UN); @fclose($fp); return true; }
+}
+
+/* ============================================================ 未认证请求限速（防审计压制） */
+function unauth_file($ip) {
+    $h = hash_hmac('sha256', $ip, k_mac(), true);
+    return STATE_DIR . '/u_' . substr(bin2hex($h), 0, 32) . '.json';
+}
+function unauth_gate($ip) {
+    if (!ensure_state_dir()) return true;
+    $f = unauth_file($ip);
+    if (!is_file($f)) return true;
+    $now = time();
+    $tmp = json_decode((string)@file_get_contents($f), true);
+    if (!is_array($tmp) || !isset($tmp['t'], $tmp['n'])) return true;
+    if ($now - (int)$tmp['t'] >= 60) return true;
+    return (int)$tmp['n'] < UNAUTH_RATE_PER_MIN;
+}
+function record_unauth_failure($ip) {
+    if (!ensure_state_dir()) return true;
+    $lockf = STATE_DIR . '/u.lock'; $fp = @fopen($lockf, 'c'); if (!$fp) return true;
+    @flock($fp, LOCK_EX);
+    try {
+        $f = unauth_file($ip);
+        $now = time();
+        $d = array('t' => $now, 'n' => 0);
+        if (is_file($f)) {
+            $tmp = json_decode((string)@file_get_contents($f), true);
+            if (is_array($tmp) && isset($tmp['t'], $tmp['n'])) $d = $tmp;
+        }
+        if ($now - (int)$d['t'] >= 60) $d = array('t' => $now, 'n' => 0);
+        $d['n'] = (int)$d['n'] + 1;
+        @file_put_contents($f, json_encode($d));
+        $files = glob(STATE_DIR . '/u_*.json') ?: array();
+        if (count($files) > UNAUTH_FILES_MAX) {
+            $byTime = array();
+            foreach ($files as $ff) { $mt = @filemtime($ff); $byTime[$ff] = $mt === false ? 0 : $mt; }
+            asort($byTime);
+            $excess = count($files) - UNAUTH_FILES_MAX;
+            $i = 0;
+            foreach ($byTime as $ff => $_) { if ($i++ >= $excess) break; @unlink($ff); }
+        }
+        $over = $d['n'] > UNAUTH_RATE_PER_MIN;
+        $count = $d['n'];
+        @flock($fp, LOCK_UN); @fclose($fp);
+        if ($over) {
+            $dateStr = date('Ymd');
+            $marker = STATE_DIR . '/.unauth_limit_notified_' . $dateStr;
+            if (!is_file($marker)) {
+                @touch($marker);
+                audit_event('UNAUTH_RATE_LIMIT', array('ip' => $ip, 'count' => $count));
+            }
+        }
+        return !$over;
+    } catch (Throwable $e) {
+        @flock($fp, LOCK_UN); @fclose($fp);
+        return true;
+    }
+}
+function clear_unauth_count($ip) {
+    if (!ensure_state_dir()) return;
+    $f = unauth_file($ip);
+    if (is_file($f)) @unlink($f);
+}
+
+/* ============================================================ 路径安全 */
+function path_inside($p, $root) { $p = str_replace('\\', '/', $p); $root = rtrim(str_replace('\\', '/', $root), '/'); return $p === $root || strpos($p . '/', $root . '/') === 0; }
+function nearest_existing($path) { while (!file_exists($path)) { $parent = dirname($path); if ($parent === $path) return false; $path = $parent; } return $path; }
+function safe_path($rel) {
+    $rel = str_replace('\\', '/', (string)$rel); $rel = trim($rel, '/');
+    if ($rel === '' || $rel === '.') return ROOT_DIR;
+    $parts = array();
+    foreach (explode('/', $rel) as $p) { if ($p === '' || $p === '.') continue; if ($p === '..' || strpos($p, "\0") !== false) throw new Exception('E_PATH'); $parts[] = $p; }
+    if (!$parts) return ROOT_DIR;
+    $abs = ROOT_DIR . '/' . implode('/', $parts);
+    if (file_exists($abs)) { $real = realpath($abs); if ($real === false || !path_inside($real, ROOT_DIR)) throw new Exception('E_PATH'); return $real; }
+    $nearest = nearest_existing($abs); if ($nearest === false) throw new Exception('E_PATH');
+    $real = realpath($nearest); if ($real === false || !path_inside($real, ROOT_DIR)) throw new Exception('E_PATH');
+    return $abs;
+}
+function rel_path($abs) { $abs = str_replace('\\', '/', $abs); $root = rtrim(str_replace('\\', '/', ROOT_DIR), '/'); if ($abs === $root) return '/'; if (strpos($abs . '/', $root . '/') === 0) return substr($abs, strlen($root)); return $abs; }
+function is_protected($abs) { if (ALLOW_MANAGE_ADMIN) return false; $abs = str_replace('\\', '/', $abs); $admin = str_replace('\\', '/', ADMIN_DIR); if ($abs === $admin) return true; return strpos($abs . '/', $admin . '/') === 0; }
+
+function safe_rrmdir($dir, $rootBound) {
+    $realDir = @realpath($dir);
+    if ($realDir === false || !path_inside($realDir, $rootBound)) throw new Exception('E_PATH');
+    $dh = @opendir($realDir); if (!$dh) throw new Exception('E_IO');
+    while (($f = readdir($dh)) !== false) {
+        if ($f === '.' || $f === '..') continue;
+        $full = $realDir . '/' . $f;
+        if (is_protected($full)) { closedir($dh); throw new Exception('E_PROTECTED'); }
+        $lst = @lstat($full);
+        if ($lst === false) continue;
+        if (($lst['mode'] & 0170000) === 0120000) { @unlink($full); continue; }
+        if (($lst['mode'] & 0170000) === 0040000) {
+            $rr = @realpath($full);
+            if ($rr === false || !path_inside($rr, $rootBound)) { closedir($dh); throw new Exception('E_PATH'); }
+            safe_rrmdir($rr, $rootBound);
+        } else { @unlink($full); }
+    }
+    closedir($dh);
+    if (!@rmdir($realDir)) throw new Exception('E_IO');
+}
+function rrmdir($dir) { return safe_rrmdir($dir, ROOT_DIR); }
+
+/* ============================================================ sysinfo */
+function php_shell($cmd) {
+    static $disabled = null;
+    if ($disabled === null) { $d = @ini_get('disable_functions'); $disabled = $d ? array_map('trim', explode(',', $d)) : array(); }
+    $ok = function($fn) use ($disabled) { return function_exists($fn) && !in_array($fn, $disabled, true); };
+    if ($ok('shell_exec')) { try { $out = @shell_exec($cmd . ' 2>/dev/null'); if (is_string($out) && trim($out) !== '') return trim($out); } catch (Throwable $e) {} }
+    if ($ok('exec')) { try { $arr = []; $rc = 0; @exec($cmd . ' 2>/dev/null', $arr, $rc); if ($rc === 0 && is_array($arr) && count($arr) > 0) return trim(implode("\n", $arr)); } catch (Throwable $e) {} }
+    if ($ok('popen')) { try { $fh = @popen($cmd . ' 2>/dev/null', 'r'); if ($fh) { $out = ''; while (!feof($fh)) $out .= fread($fh, 4096); pclose($fh); if ($out !== '') return trim($out); } } catch (Throwable $e) {} }
+    return null;
+}
+function is_windows() { return strtoupper(substr(PHP_OS, 0, 3)) === 'WIN'; }
+function sysinfo_cpu_count() {
+    $n = php_shell('nproc'); if ($n !== null && ctype_digit($n)) return (int)$n;
+    if (@is_readable('/proc/cpuinfo')) { $d = @file_get_contents('/proc/cpuinfo'); if ($d !== false) { $c = preg_match_all('/^processor\s*:/m', $d); if ($c > 0) return $c; } }
+    return null;
+}
+function sysinfo_load() {
+    if (function_exists('sys_getloadavg')) { $l = @sys_getloadavg(); if (is_array($l) && count($l) >= 3) return array(round($l[0],2), round($l[1],2), round($l[2],2)); }
+    if (@is_readable('/proc/loadavg')) { $raw = @file_get_contents('/proc/loadavg'); if ($raw !== false && preg_match('/^([\d.]+)\s+([\d.]+)\s+([\d.]+)/', $raw, $m)) return array(round((float)$m[1],2), round((float)$m[2],2), round((float)$m[3],2)); }
+    return null;
+}
+function sysinfo_mem_cgroup() {
+    $read = function($path) { if (!@is_readable($path)) return null; $v = @file_get_contents($path); return $v === false ? null : trim($v); };
+    $maxV2 = $read('/sys/fs/cgroup/memory.max'); $curV2 = $read('/sys/fs/cgroup/memory.current');
+    if ($maxV2 !== null && $curV2 !== null && ctype_digit($maxV2) && ctype_digit($curV2)) { $t = (int)$maxV2; $u = (int)$curV2; if ($t > 0 && $t < 0x400000000000) return array('total'=>$t,'used'=>$u,'free'=>max(0,$t-$u)); }
+    $maxV1 = $read('/sys/fs/cgroup/memory/memory.limit_in_bytes'); $curV1 = $read('/sys/fs/cgroup/memory/memory.usage_in_bytes');
+    if ($maxV1 !== null && $curV1 !== null && ctype_digit($maxV1) && ctype_digit($curV1)) { $t = (int)$maxV1; $u = (int)$curV1; if ($t > 0 && $t < 0x400000000000) return array('total'=>$t,'used'=>$u,'free'=>max(0,$t-$u)); }
+    return null;
+}
+function sysinfo_mem() {
+    $cg = sysinfo_mem_cgroup(); if ($cg !== null) return $cg;
+    if (@is_readable('/proc/meminfo')) {
+        $mem = @file_get_contents('/proc/meminfo');
+        if ($mem !== false) {
+            $t = 0; $f = 0;
+            if (preg_match('/MemTotal:\s+(\d+)\s+kB/i', $mem, $m1)) $t = (int)$m1[1] * 1024;
+            if (preg_match('/MemAvailable:\s+(\d+)\s+kB/i', $mem, $m2)) $f = (int)$m2[1] * 1024;
+            else if (preg_match('/MemFree:\s+(\d+)\s+kB/i', $mem, $m3)) $f = (int)$m3[1] * 1024;
+            if ($t > 0 && $f > 0) return array('total'=>$t,'free'=>$f,'used'=>$t-$f);
+        }
+    }
+    return null;
+}
+function sysinfo_disk() {
+    if (function_exists('disk_free_space') && function_exists('disk_total_space')) {
+        $f = @disk_free_space(ROOT_DIR); $t = @disk_total_space(ROOT_DIR);
+        if ($f !== false && $t !== false && $t > 0) return array('total'=>$t,'free'=>$f,'used'=>$t-$f);
+    }
+    return null;
+}
+function sysinfo_uptime() {
+    if (@is_readable('/proc/uptime')) { $raw = @file_get_contents('/proc/uptime'); if ($raw !== false && preg_match('/^([\d.]+)/', $raw, $m)) return (int)floatval($m[1]); }
+    if (@is_readable('/proc/stat')) { $raw = @file_get_contents('/proc/stat'); if ($raw !== false && preg_match('/^btime\s+(\d+)/m', $raw, $m)) { $b = (int)$m[1]; if ($b > 0) return max(0, time() - $b); } }
+    return null;
+}
+function collect_sysinfo() {
+    $info = array();
+    $load = sysinfo_load(); if ($load !== null) $info['load'] = $load;
+    $nc = sysinfo_cpu_count(); if ($nc !== null && $nc > 0) $info['cpu_count'] = $nc;
+    $mem = sysinfo_mem(); if ($mem !== null) $info['mem'] = $mem;
+    $disk = sysinfo_disk(); if ($disk !== null) $info['disk'] = $disk;
+    $up = sysinfo_uptime(); if ($up !== null) $info['uptime'] = $up;
+    $info['time'] = date('c'); $info['ts'] = time();
+    return $info;
+}
+
+/* ============================================================ 基础命令 */
+function cmd_ping() {
+    return array(
+        'version' => MGR_VERSION, 'runtime' => 'php', 'php' => PHP_VERSION,
+        'admin' => basename(ADMIN_DIR), 'root' => basename(ROOT_DIR), 'ts' => time(),
+        'features' => array('sysinfo','zip','zip_multi','copy','move','delete_multi','self_backup','self_update','restore_backup','cleanup_backup','self_delete','self_delete_dir','tmp_info','tmp_cleanup','audit_list','audit_read','sys_tmp_scan','sys_tmp_cleanup','traffic_status','traffic_enable','traffic_disable','traffic_stats','traffic_query'),
+        'sysinfo' => collect_sysinfo(),
+    );
+}
+function cmd_list($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    if (!is_dir($abs)) throw new Exception('E_NOTDIR');
+    $items = array(); $dh = @opendir($abs); if (!$dh) throw new Exception('E_IO');
+    while (($name = readdir($dh)) !== false) {
+        if ($name === '.' || $name === '..') continue;
+        $full = $abs . '/' . $name; $isDir = is_dir($full) && !is_link($full);
+        $items[] = array('name'=>$name,'path'=>rel_path($full),'type'=>$isDir?'dir':'file','size'=>$isDir?0:(int)@filesize($full),'mtime'=>(int)@filemtime($full),'protected'=>is_protected($full));
+    }
+    closedir($dh);
+    usort($items, function($a, $b) { if ($a['type'] !== $b['type']) return $a['type'] === 'dir' ? -1 : 1; return strcmp($a['name'], $b['name']); });
+    return array('path' => rel_path($abs), 'items' => $items);
+}
+function cmd_read($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    list($fp, $size) = safe_open_read($abs, MAX_READ_SIZE);
+    $data = '';
+    while (!feof($fp)) {
+        $chunk = fread($fp, 65536);
+        if ($chunk === false) { fclose($fp); throw new Exception('E_IO'); }
+        $data .= $chunk;
+        if (strlen($data) > MAX_READ_SIZE) { fclose($fp); throw new Exception('E_TOOBIG'); }
+    }
+    fclose($fp);
+    return array('path'=>rel_path($abs),'size'=>strlen($data),'data_b64'=>base64_encode($data));
+}
+function cmd_read_chunk($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    $offset = isset($args['offset']) ? (int)$args['offset'] : 0;
+    $len = isset($args['len']) ? (int)$args['len'] : (2*1024*1024);
+    if ($offset < 0) throw new Exception('E_ARG');
+    if ($len <= 0) $len = 2 * 1024 * 1024; if ($len > 4 * 1024 * 1024) $len = 4 * 1024 * 1024;
+    list($fp, $size) = safe_open_read($abs, 0);
+    if ($offset >= $size) { fclose($fp); return array('path'=>rel_path($abs),'size'=>$size,'offset'=>$offset,'len'=>0,'data_b64'=>''); }
+    $actual = $len; if ($offset + $actual > $size) $actual = $size - $offset;
+    if ($offset > 0) @fseek($fp, $offset);
+    $data = ''; $read = 0;
+    while ($read < $actual) {
+        $chunk = fread($fp, min(65536, $actual - $read));
+        if ($chunk === false || $chunk === '') break;
+        $data .= $chunk; $read += strlen($chunk);
+    }
+    fclose($fp);
+    return array('path'=>rel_path($abs),'size'=>$size,'offset'=>$offset,'len'=>strlen($data),'data_b64'=>base64_encode($data));
+}
+function cmd_write($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    $mode = isset($args['mode']) ? $args['mode'] : 'overwrite';
+    if ($mode !== 'overwrite' && $mode !== 'append') throw new Exception('E_ARG');
+    if (is_protected($abs)) throw new Exception('E_PROTECTED');
+    if (is_dir($abs)) throw new Exception('E_ISDIR');
+    $data = base64_decode(isset($args['data_b64']) ? $args['data_b64'] : '', true);
+    if ($data === false) throw new Exception('E_ARG');
+    if ($mode === 'append') {
+        $fp = safe_open_append($abs);
+        $n = fwrite($fp, $data);
+        fclose($fp);
+        if ($n !== strlen($data)) throw new Exception('E_IO');
+        $st = @stat($abs);
+        return array('path'=>rel_path($abs),'size'=>$st ? $st['size'] : null,'appended'=>strlen($data));
+    }
+    $dir = dirname($abs); if (!is_dir($dir)) { if (!@mkdir($dir, 0755, true)) throw new Exception('E_MKDIR'); }
+    $tmp = $dir . '/.msync-' . bin2hex(random_bytes(6));
+    $fh = @fopen($tmp, 'wb'); if (!$fh) throw new Exception('E_IO');
+    $n = @fwrite($fh, $data); @fflush($fh); @fclose($fh);
+    if ($n !== strlen($data)) { @unlink($tmp); throw new Exception('E_IO'); }
+    if (!@rename($tmp, $abs)) { @unlink($tmp); throw new Exception('E_IO'); }
+    @chmod($abs, 0644);
+    return array('path'=>rel_path($abs),'size'=>(int)@filesize($abs));
+}
+function cmd_mkdir($args) { $abs = safe_path(isset($args['path']) ? $args['path'] : ''); if (is_protected($abs)) throw new Exception('E_PROTECTED'); if (is_dir($abs) && !is_link($abs)) return array('path'=>rel_path($abs),'existed'=>true); if (!@mkdir($abs, 0755, true)) throw new Exception('E_MKDIR'); return array('path'=>rel_path($abs),'created'=>true); }
+function cmd_delete($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    if (is_protected($abs)) throw new Exception('E_PROTECTED');
+    if ($abs === ROOT_DIR) throw new Exception('E_PATH');
+    if (!file_exists($abs) && !is_link($abs)) throw new Exception('E_NOENT');
+    if (is_link($abs)) { @unlink($abs); return array('path'=>rel_path($abs),'deleted'=>true); }
+    if (is_dir($abs)) { if (empty($args['recursive'])) throw new Exception('E_ISDIR'); safe_rrmdir($abs, ROOT_DIR); }
+    else { if (!@unlink($abs)) throw new Exception('E_IO'); }
+    return array('path'=>rel_path($abs),'deleted'=>true);
+}
+function cmd_delete_multi($args) {
+    $items = isset($args['items']) && is_array($args['items']) ? $args['items'] : array();
+    if (count($items) > DELETE_MULTI_MAX_PATHS) throw new Exception('E_TOO_MANY');
+    $deleted = array(); $failed = array();
+    foreach ($items as $it) {
+        $path = isset($it['path']) ? (string)$it['path'] : '';
+        $recursive = !empty($it['recursive']);
+        try {
+            $abs = safe_path($path);
+            if (is_protected($abs)) throw new Exception('E_PROTECTED');
+            if ($abs === ROOT_DIR) throw new Exception('E_PATH');
+            if (!file_exists($abs) && !is_link($abs)) throw new Exception('E_NOENT');
+            if (is_link($abs)) { if (!@unlink($abs)) throw new Exception('E_IO'); }
+            else if (is_dir($abs)) { if (!$recursive) throw new Exception('E_ISDIR'); safe_rrmdir($abs, ROOT_DIR); }
+            else { if (!@unlink($abs)) throw new Exception('E_IO'); }
+            $deleted[] = rel_path($abs);
+        } catch (Throwable $e) { $failed[] = array('path' => $path, 'err' => $e->getMessage()); }
+    }
+    return array('deleted' => $deleted, 'failed' => $failed, 'total' => count($items));
+}
+function cmd_rename($args) {
+    $from = safe_path(isset($args['from']) ? $args['from'] : '');
+    $to = safe_path(isset($args['to']) ? $args['to'] : '');
+    if (is_protected($from) || is_protected($to)) throw new Exception('E_PROTECTED');
+    if (!file_exists($from) && !is_link($from)) throw new Exception('E_NOENT');
+    if (file_exists($to) || is_link($to)) throw new Exception('E_EXISTS');
+    $parent = dirname($to); if (!is_dir($parent)) @mkdir($parent, 0755, true);
+    if (!@rename($from, $to)) throw new Exception('E_IO');
+    return array('from'=>rel_path($from),'to'=>rel_path($to));
+}
+function cmd_stat($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    if (!file_exists($abs) && !is_link($abs)) throw new Exception('E_NOENT');
+    return array('path'=>rel_path($abs),'type'=>(is_dir($abs) && !is_link($abs))?'dir':'file','size'=>is_file($abs)?(int)@filesize($abs):0,'mtime'=>(int)@filemtime($abs),'protected'=>is_protected($abs));
+}
+function cmd_tree($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    if (!is_dir($abs)) throw new Exception('E_NOTDIR');
+    $files = array(); $stack = array($abs); $guard = 0;
+    $hashBytes = 0; $hashCount = 0; $partial = false;
+    while ($stack && $guard++ < 200000) {
+        $d = array_pop($stack); if (is_protected($d)) continue;
+        $dh = @opendir($d); if (!$dh) continue;
+        while (($f = readdir($dh)) !== false) {
+            if ($f === '.' || $f === '..') continue;
+            $full = $d . '/' . $f;
+            if (is_link($full)) continue;
+            if (is_dir($full)) { if (!is_protected($full)) $stack[] = $full; }
+            else {
+                if (is_protected($full)) continue;
+                $st = @lstat($full); if ($st === false) continue;
+                if (($st['mode'] & 0170000) !== 0100000) continue;
+                $size = (int)$st['size'];
+                $sha = null;
+                if (!$partial) {
+                    if ($hashCount + 1 > TREE_HASH_MAX_FILES || $hashBytes + $size > TREE_HASH_MAX_BYTES) {
+                        $partial = true;
+                    } else {
+                        try {
+                            $realP = @realpath($full);
+                            if ($realP !== false && path_inside($realP, ROOT_DIR) && !is_link($realP)) {
+                                $sha = @hash_file('sha256', $realP) ?: null;
+                                if ($sha !== null) { $hashBytes += $size; $hashCount++; }
+                            }
+                        } catch (Throwable $e) {}
+                    }
+                }
+                $files[] = array('path'=>rel_path($full),'size'=>$size,'sha256'=>$sha,'protected'=>false);
+            }
+        }
+        closedir($dh);
+    }
+    return array('files'=>$files, 'partial'=>$partial, 'hashed_files'=>$hashCount, 'hashed_bytes'=>$hashBytes);
+}
+
+/* ============================================================ 复制 / 移动 */
+function copy_dir_recursive($src, $dst) {
+    if (is_protected($src)) throw new Exception('E_PROTECTED');
+    $real = @realpath($src); if ($real === false || !path_inside($real, ROOT_DIR)) throw new Exception('E_PATH');
+    if (!is_dir($dst)) { if (!@mkdir($dst, 0755, true) && !is_dir($dst)) throw new Exception('E_MKDIR'); }
+    $dh = @opendir($real); if (!$dh) throw new Exception('E_IO');
+    while (($f = readdir($dh)) !== false) {
+        if ($f === '.' || $f === '..') continue;
+        $s = $real . '/' . $f; $d = $dst . '/' . $f;
+        if (is_protected($s) || is_link($s)) continue;
+        $st = @lstat($s); if ($st === false) continue;
+        if (($st['mode'] & 0170000) === 0040000) copy_dir_recursive($s, $d);
+        else if (($st['mode'] & 0170000) === 0100000) { if (!@copy($s, $d)) { closedir($dh); throw new Exception('E_IO'); } }
+    }
+    closedir($dh);
+}
+function cmd_copy($args) {
+    $from = safe_path(isset($args['from']) ? $args['from'] : '');
+    $to = safe_path(isset($args['to']) ? $args['to'] : '');
+    if (is_protected($from) || is_protected($to)) throw new Exception('E_PROTECTED');
+    if ($from === ROOT_DIR) throw new Exception('E_PATH');
+    if (!file_exists($from) && !is_link($from)) throw new Exception('E_NOENT');
+    if (file_exists($to) || is_link($to)) throw new Exception('E_EXISTS');
+    if (is_link($from)) throw new Exception('E_PROTECTED');
+    if (is_dir($from)) { if (strpos($to . '/', $from . '/') === 0) throw new Exception('E_PATH'); copy_dir_recursive($from, $to); }
+    else { $parent = dirname($to); if (!is_dir($parent)) @mkdir($parent, 0755, true); if (!@copy($from, $to)) throw new Exception('E_IO'); }
+    return array('from'=>rel_path($from),'to'=>rel_path($to));
+}
+function cmd_move($args) {
+    $from = safe_path(isset($args['from']) ? $args['from'] : '');
+    $to = safe_path(isset($args['to']) ? $args['to'] : '');
+    if (is_protected($from) || is_protected($to)) throw new Exception('E_PROTECTED');
+    if ($from === ROOT_DIR) throw new Exception('E_PATH');
+    if (!file_exists($from) && !is_link($from)) throw new Exception('E_NOENT');
+    if (file_exists($to) || is_link($to)) throw new Exception('E_EXISTS');
+    if (is_link($from)) throw new Exception('E_PROTECTED');
+    if (is_dir($from) && strpos($to . '/', $from . '/') === 0) throw new Exception('E_PATH');
+    $parent = dirname($to); if (!is_dir($parent)) @mkdir($parent, 0755, true);
+    if (@rename($from, $to)) return array('from'=>rel_path($from),'to'=>rel_path($to));
+    if (is_dir($from)) { copy_dir_recursive($from, $to); safe_rrmdir($from, ROOT_DIR); }
+    else { if (!@copy($from, $to)) throw new Exception('E_IO'); if (!@unlink($from)) throw new Exception('E_IO'); }
+    return array('from'=>rel_path($from),'to'=>rel_path($to));
+}
+
+/* ============================================================ Zip */
+function cleanup_stale_zips() {
+    $files = glob(MSYNC_TEMP_DIR . '/zip_*') ?: array(); $now = time();
+    foreach ($files as $f) { $mt = @filemtime($f); if ($mt !== false && $now - $mt > 3600) @unlink($f); }
+}
+function cmd_zip($args) {
+    $abs = safe_path(isset($args['path']) ? $args['path'] : '');
+    if (!is_dir($abs) || is_link($abs)) throw new Exception('E_NOTDIR');
+    if (is_protected($abs)) throw new Exception('E_PROTECTED');
+    if ($abs === ROOT_DIR) throw new Exception('E_PATH');
+    if (!class_exists('ZipArchive')) throw new Exception('E_NO_ZIP');
+    if (!ensure_msync_temp_dir()) throw new Exception('E_TEMP');
+    cleanup_stale_zips();
+    $handle = bin2hex(random_bytes(16));
+    $tmpPath = MSYNC_TEMP_DIR . '/zip_' . $handle . '.tmp';
+    $finalPath = MSYNC_TEMP_DIR . '/zip_' . $handle . '.zip';
+    $zip = new ZipArchive();
+    if ($zip->open($tmpPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) throw new Exception('E_ZIP');
+    $baseName = basename($abs); if ($baseName === '' || $baseName === '.' || $baseName === DIRECTORY_SEPARATOR) $baseName = 'folder';
+    $totalSize = 0; $maxSize = 500 * 1024 * 1024; $maxSingle = 100 * 1024 * 1024; $maxFiles = 50000; $fileCount = 0;
+    try {
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($abs, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+        foreach ($it as $file) {
+            if (++$fileCount > $maxFiles) throw new Exception('E_TOO_MANY');
+            $p = $file->getPathname();
+            if (is_protected($p) || $file->isLink()) continue;
+            $rel = str_replace('\\', '/', substr($p, strlen($abs) + 1));
+            if ($rel === '' || strpos($rel, '..') !== false) continue;
+            $local = $baseName . '/' . $rel;
+            if ($file->isDir()) { $zip->addEmptyDir($local); }
+            else { $fsize = $file->getSize(); if ($fsize === false || $fsize > $maxSingle) continue; $totalSize += $fsize; if ($totalSize > $maxSize) throw new Exception('E_TOOBIG'); if (!$zip->addFile($p, $local)) throw new Exception('E_ZIP'); }
+        }
+        if (!$zip->close()) { @unlink($tmpPath); throw new Exception('E_ZIP'); }
+    } catch (Throwable $e) { @$zip->close(); @unlink($tmpPath); throw $e; }
+    if (!@rename($tmpPath, $finalPath)) { @unlink($tmpPath); throw new Exception('E_IO'); }
+    @chmod($finalPath, 0600);
+    return array('handle'=>$handle, 'name'=>$baseName . '.zip', 'size'=>(int)@filesize($finalPath));
+}
+function cmd_zip_multi($args) {
+    $paths = isset($args['paths']) && is_array($args['paths']) ? $args['paths'] : array();
+    if (count($paths) === 0) throw new Exception('E_ARG');
+    if (count($paths) > ZIP_MULTI_MAX_PATHS) throw new Exception('E_TOO_MANY');
+    if (!class_exists('ZipArchive')) throw new Exception('E_NO_ZIP');
+    if (!ensure_msync_temp_dir()) throw new Exception('E_TEMP');
+    cleanup_stale_zips();
+    $handle = bin2hex(random_bytes(16));
+    $tmpPath = MSYNC_TEMP_DIR . '/zip_' . $handle . '.tmp';
+    $finalPath = MSYNC_TEMP_DIR . '/zip_' . $handle . '.zip';
+    $zip = new ZipArchive();
+    if ($zip->open($tmpPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) throw new Exception('E_ZIP');
+    $MAX_TOTAL = 500 * 1024 * 1024; $MAX_SINGLE = 100 * 1024 * 1024; $MAX_FILES = 50000;
+    $totalSize = 0; $fileCount = 0;
+    $skipped = array();
+    $rootPrefix = rtrim(str_replace('\\', '/', ROOT_DIR), '/');
+    try {
+        foreach ($paths as $p) {
+            $rel = (string)$p;
+            try {
+                $abs = safe_path($rel);
+                if (is_protected($abs)) { $skipped[] = array('path'=>$rel, 'reason'=>'protected'); continue; }
+                if (!file_exists($abs) && !is_link($abs)) { $skipped[] = array('path'=>$rel, 'reason'=>'noent'); continue; }
+                if (is_link($abs)) { $skipped[] = array('path'=>$rel, 'reason'=>'symlink'); continue; }
+                $real = @realpath($abs);
+                if ($real === false || !path_inside($real, ROOT_DIR)) { $skipped[] = array('path'=>$rel, 'reason'=>'path'); continue; }
+                $inZipPath = ltrim(str_replace('\\', '/', substr($real, strlen($rootPrefix))), '/');
+                if ($inZipPath === '') continue;
+                if (is_dir($real)) {
+                    $baseName = basename($real);
+                    $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($real, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+                    foreach ($it as $file) {
+                        if (++$fileCount > $MAX_FILES) throw new Exception('E_TOO_MANY');
+                        $fp = $file->getPathname();
+                        if (is_protected($fp) || $file->isLink()) continue;
+                        if ($file->isDir()) continue;
+                        $fsize = $file->getSize(); if ($fsize === false || $fsize > $MAX_SINGLE) continue;
+                        $totalSize += $fsize; if ($totalSize > $MAX_TOTAL) throw new Exception('E_TOOBIG');
+                        $subRel = str_replace('\\', '/', substr($fp, strlen($real) + 1));
+                        $local = ($inZipPath === '' ? $baseName : $inZipPath) . '/' . $subRel;
+                        if (!$zip->addFile($fp, $local)) throw new Exception('E_ZIP');
+                    }
+                } else {
+                    $fsize = @filesize($real);
+                    if ($fsize === false || $fsize > $MAX_SINGLE) { $skipped[] = array('path'=>$rel, 'reason'=>'toobig'); continue; }
+                    $totalSize += $fsize; if ($totalSize > $MAX_TOTAL) throw new Exception('E_TOOBIG');
+                    if (!$zip->addFile($real, $inZipPath)) throw new Exception('E_ZIP');
+                    $fileCount++;
+                }
+            } catch (Throwable $e) {
+                $skipped[] = array('path'=>$rel, 'reason'=>($e->getMessage() ?: 'err'));
+            }
+        }
+        if (!$zip->close()) { @unlink($tmpPath); throw new Exception('E_ZIP'); }
+    } catch (Throwable $e) { @$zip->close(); @unlink($tmpPath); throw $e; }
+    if (!@rename($tmpPath, $finalPath)) { @unlink($tmpPath); throw new Exception('E_IO'); }
+    @chmod($finalPath, 0600);
+    $name = 'files_' . date('Ymd_His') . '.zip';
+    return array('handle'=>$handle, 'name'=>$name, 'size'=>(int)@filesize($finalPath), 'skipped'=>$skipped, 'count'=>$fileCount);
+}
+function cmd_zip_read($args) {
+    $handle = isset($args['handle']) ? (string)$args['handle'] : '';
+    if (!preg_match('/^[a-f0-9]{32}$/', $handle)) throw new Exception('E_ARG');
+    $offset = isset($args['offset']) ? (int)$args['offset'] : 0;
+    $len = isset($args['len']) ? (int)$args['len'] : (2*1024*1024);
+    if ($offset < 0) throw new Exception('E_ARG'); if ($len <= 0) $len = 2*1024*1024; if ($len > 4*1024*1024) $len = 4*1024*1024;
+    $path = MSYNC_TEMP_DIR . '/zip_' . $handle . '.zip';
+    if (!is_file($path) || is_link($path)) throw new Exception('E_NOENT');
+    list($fp, $size) = safe_open_read($path, 0);
+    if ($offset >= $size) { fclose($fp); return array('offset'=>$offset,'len'=>0,'size'=>$size,'data_b64'=>''); }
+    $actual = $len; if ($offset + $actual > $size) $actual = $size - $offset;
+    if ($offset > 0) @fseek($fp, $offset);
+    $data = ''; $read = 0;
+    while ($read < $actual) {
+        $chunk = fread($fp, min(65536, $actual - $read));
+        if ($chunk === false || $chunk === '') break;
+        $data .= $chunk; $read += strlen($chunk);
+    }
+    fclose($fp);
+    return array('offset'=>$offset,'len'=>strlen($data),'size'=>$size,'data_b64'=>base64_encode($data));
+}
+function cmd_zip_delete($args) {
+    $handle = isset($args['handle']) ? (string)$args['handle'] : '';
+    if (!preg_match('/^[a-f0-9]{32}$/', $handle)) throw new Exception('E_ARG');
+    $path = MSYNC_TEMP_DIR . '/zip_' . $handle . '.zip';
+    if (is_file($path) && !is_link($path)) @unlink($path);
+    return array('ok'=>true);
+}
+
+/* ============================================================ 临时目录（.msync_temp） */
+function cmd_tmp_info() {
+    if (!is_dir(MSYNC_TEMP_DIR)) return array('dir'=>MSYNC_TEMP_DIR,'files'=>0,'size'=>0,'exists'=>false,'state_dir'=>STATE_DIR,'state_exists'=>is_dir(STATE_DIR));
+    $entries = @scandir(MSYNC_TEMP_DIR) ?: array(); $files = 0; $total = 0;
+    foreach ($entries as $f) { if ($f === '.' || $f === '..') continue; $full = MSYNC_TEMP_DIR . '/' . $f; if (is_file($full) && !is_link($full)) { $files++; $total += (int)@filesize($full); } }
+    return array('dir'=>MSYNC_TEMP_DIR,'files'=>$files,'size'=>$total,'exists'=>true,'state_dir'=>STATE_DIR,'state_exists'=>is_dir(STATE_DIR),'state_size'=>state_dir_size_tmp_only());
+}
+function cmd_tmp_cleanup($args) {
+    $removeDir = !empty($args['remove_dir']);
+    if (!is_dir(MSYNC_TEMP_DIR)) return array('ok'=>true,'deleted'=>0,'freed'=>0,'existed'=>false,'dir'=>'msync_temp');
+    $r = cleanup_msync_temp_all($removeDir);
+    return array('ok'=>true,'deleted'=>$r['deleted'],'freed'=>$r['freed'],'existed'=>true,'dir'=>'msync_temp');
+}
+
+/* ============================================================ 系统临时目录清理 */
+function sys_tmp_dirs() { return array('/tmp', '/var/tmp'); }
+function sys_tmp_should_skip($name, $full) {
+    static $skip_prefixes = array(
+        'systemd-private-', 'snap-private-tmp', 'snap-private-',
+        '.X11-unix', '.XIM-unix', '.ICE-unix', '.font-unix', '.Test-unix',
+        '.org.chromium.', '.com.google.Chrome', '.waxwing-', '.esd-',
+        'ssh-XXXXXX', 'ssh-', '.X0-lock',
+    );
+    foreach ($skip_prefixes as $p) { if (strpos($name, $p) === 0) return true; }
+    $adminReal = realpath(ADMIN_DIR);
+    $real = @realpath($full);
+    if ($adminReal !== false && $real !== false && (strpos($real . '/', $adminReal . '/') === 0 || $real === $adminReal)) return true;
+    return false;
+}
+function sys_tmp_size_fast($dir, $maxEntries = 10000) {
+    $total = 0; $count = 0;
+    $realDir = @realpath($dir);
+    if ($realDir === false) return 0;
+    $stack = array($realDir);
+    while ($stack && $count < $maxEntries) {
+        $d = array_pop($stack);
+        $dh = @opendir($d); if (!$dh) continue;
+        while (($f = readdir($dh)) !== false) {
+            if ($f === '.' || $f === '..') continue;
+            if (++$count > $maxEntries) { closedir($dh); break 2; }
+            $full = $d . '/' . $f;
+            $lst = @lstat($full);
+            if ($lst === false) continue;
+            if (($lst['mode'] & 0170000) === 0120000) continue;
+            if (($lst['mode'] & 0170000) === 0040000) {
+                $rr = @realpath($full);
+                if ($rr !== false) $stack[] = $rr;
+            } else {
+                $total += (int)$lst['size'];
+            }
+        }
+        closedir($dh);
+    }
+    return $total;
+}
+function sys_tmp_rmdir_force($dir, $rootBound) {
+    $realDir = @realpath($dir);
+    if ($realDir === false || !path_inside($realDir, $rootBound)) return false;
+    $dh = @opendir($realDir); if (!$dh) return false;
+    while (($f = readdir($dh)) !== false) {
+        if ($f === '.' || $f === '..') continue;
+        $full = $realDir . '/' . $f;
+        $lst = @lstat($full);
+        if ($lst === false) continue;
+        if (($lst['mode'] & 0170000) === 0120000) { @unlink($full); continue; }
+        if (($lst['mode'] & 0170000) === 0040000) {
+            $rr = @realpath($full);
+            if ($rr === false || !path_inside($rr, $rootBound)) continue;
+            sys_tmp_rmdir_force($rr, $rootBound);
+        } else {
+            @unlink($full);
+        }
+    }
+    closedir($dh);
+    return @rmdir($realDir);
+}
+function cmd_sys_tmp_scan($args) {
+    $dirs = sys_tmp_dirs();
+    $out = array();
+    $total_entries = 0; $total_bytes = 0;
+    $count = 0;
+    $truncated = false;
+    foreach ($dirs as $dir) {
+        if (!is_dir($dir) || is_link($dir)) continue;
+        $dh = @opendir($dir); if (!$dh) continue;
+        $dcnt = 0; $dbytes = 0;
+        while (($f = readdir($dh)) !== false) {
+            if ($f === '.' || $f === '..') continue;
+            if (++$count > SYSTMP_MAX_ENTRIES) { $truncated = true; break 2; }
+            $full = $dir . '/' . $f;
+            $lst = @lstat($full);
+            if ($lst === false) continue;
+            if (($lst['mode'] & 0170000) === 0120000) continue;
+            if (sys_tmp_should_skip($f, $full)) continue;
+            $dcnt++;
+            if (($lst['mode'] & 0170000) === 0040000) { $dbytes += sys_tmp_size_fast($full, 2000); }
+            else { $dbytes += (int)$lst['size']; }
+        }
+        closedir($dh);
+        if ($dcnt > 0) { $out[] = array('dir' => $dir, 'entries' => $dcnt, 'bytes' => $dbytes); $total_entries += $dcnt; $total_bytes += $dbytes; }
+    }
+    return array('dirs' => $out, 'total_entries' => $total_entries, 'total_bytes' => $total_bytes, 'truncated' => $truncated);
+}
+function cmd_sys_tmp_cleanup($args) {
+    $dirs = sys_tmp_dirs();
+    $out = array();
+    $total_deleted = 0; $total_skipped = 0; $total_freed = 0;
+    $count = 0; $truncated = false;
+    $start = microtime(true);
+    foreach ($dirs as $dir) {
+        if (!is_dir($dir) || is_link($dir)) continue;
+        if (!is_writable($dir)) continue;
+        $realDir = @realpath($dir);
+        if ($realDir === false) continue;
+        $dh = @opendir($realDir); if (!$dh) continue;
+        $dcnt = 0; $dskip = 0; $dfree = 0;
+        while (($f = readdir($dh)) !== false) {
+            if ($f === '.' || $f === '..') continue;
+            if (++$count > SYSTMP_MAX_ENTRIES) { $truncated = true; break 2; }
+            if (microtime(true) - $start > SYSTMP_MAX_SECONDS) { $truncated = true; break 2; }
+            $full = $realDir . '/' . $f;
+            $lst = @lstat($full);
+            if ($lst === false) { $dskip++; continue; }
+            if (($lst['mode'] & 0170000) === 0120000) { $dskip++; continue; }
+            if (sys_tmp_should_skip($f, $full)) { $dskip++; continue; }
+            $ok = false; $sz = 0;
+            if (($lst['mode'] & 0170000) === 0040000) {
+                $sz = sys_tmp_size_fast($full, 5000);
+                $ok = sys_tmp_rmdir_force($full, $realDir);
+            } else {
+                $sz = (int)$lst['size'];
+                $ok = @unlink($full);
+            }
+            if ($ok) { $dcnt++; $dfree += $sz; }
+            else { $dskip++; }
+        }
+        closedir($dh);
+        if ($dcnt > 0 || $dskip > 0) {
+            $out[] = array('dir' => $dir, 'deleted' => $dcnt, 'skipped' => $dskip, 'freed' => $dfree);
+            $total_deleted += $dcnt; $total_skipped += $dskip; $total_freed += $dfree;
+        }
+    }
+    return array('dirs' => $out, 'total_deleted' => $total_deleted, 'total_skipped' => $total_skipped, 'total_freed' => $total_freed, 'truncated' => $truncated);
+}
+
+/* ============================================================ 审计接口 */
+function cmd_audit_list() {
+    if (!is_dir(STATE_DIR)) return array('files' => array());
+    $files = glob(STATE_DIR . '/audit_*.log') ?: array(); $out = array();
+    foreach ($files as $f) {
+        if (preg_match('/audit_(\d{8})\.log$/', $f, $m)) { $out[] = array('date'=>$m[1], 'size'=>(int)@filesize($f)); }
+    }
+    usort($out, function($a,$b){ return strcmp($a['date'], $b['date']); });
+    return array('files' => $out);
+}
+function cmd_audit_read($args) {
+    $date = isset($args['date']) ? (string)$args['date'] : '';
+    if (!preg_match('/^\d{8}$/', $date)) throw new Exception('E_ARG');
+    $path = STATE_DIR . '/audit_' . $date . '.log';
+    if (!is_file($path) || is_link($path)) throw new Exception('E_NOENT');
+    list($fp, $size) = safe_open_read($path, 0);
+    $offset = isset($args['offset']) ? (int)$args['offset'] : 0;
+    $len = isset($args['len']) ? (int)$args['len'] : AUDIT_READ_CHUNK;
+    if ($offset < 0) $offset = 0;
+    if ($len <= 0) $len = AUDIT_READ_CHUNK;
+    if ($len > AUDIT_READ_CHUNK) $len = AUDIT_READ_CHUNK;
+    if ($offset >= $size) { fclose($fp); return array('date'=>$date,'size'=>$size,'offset'=>$offset,'len'=>0,'data_b64'=>''); }
+    $actual = $len; if ($offset + $actual > $size) $actual = $size - $offset;
+    if ($offset > 0) @fseek($fp, $offset);
+    $data = ''; $read = 0;
+    while ($read < $actual) {
+        $chunk = fread($fp, min(65536, $actual - $read));
+        if ($chunk === false || $chunk === '') break;
+        $data .= $chunk; $read += strlen($chunk);
+    }
+    fclose($fp);
+    return array('date'=>$date,'size'=>$size,'offset'=>$offset,'len'=>strlen($data),'data_b64'=>base64_encode($data));
+}
+
+/* ============================================================ 流量记录 */
+function traffic_dir() { return STATE_DIR . '/traffic'; }
+function traffic_htaccess_path() { return ROOT_DIR . '/.htaccess'; }
+function traffic_hook_path() { return ADMIN_DIR . '/' . TRAFFIC_HOOK_BASENAME; }
+
+function ensure_traffic_dir() {
+    $d = traffic_dir();
+    if (is_link($d)) return false;
+    if (!file_exists($d)) {
+        if (!@mkdir($d, 0700, true)) return false;
+        @file_put_contents($d . '/index.html', '');
+        @file_put_contents($d . '/.htaccess', "Require all denied\nDeny from all\n");
+        @chmod($d, 0700);
+        return true;
+    }
+    if (!is_dir($d)) return false;
+    $st = @stat($d);
+    if ($st === false) return false;
+    if (function_exists('posix_getuid')) { if ((int)$st['uid'] !== posix_getuid()) return false; }
+    if (($st['mode'] & 0077) !== 0) return false;
+    return true;
+}
+
+function cleanup_old_traffic() {
+    $d = traffic_dir();
+    if (!is_dir($d)) return;
+    $mark = $d . '/.traffic_lastclean';
+    $now = time();
+    if (is_file($mark)) {
+        $last = @filemtime($mark);
+        if ($last !== false && $now - $last < 300) return;
+    }
+    @touch($mark);
+    $cutoff = $now - TRAFFIC_RETENTION_DAYS * 86400;
+    $entries = @scandir($d) ?: array();
+    $cntFiles = array();
+    foreach ($entries as $f) {
+        if ($f === '.' || $f === '..') continue;
+        $full = $d . '/' . $f;
+        if (preg_match('/^traffic_(\d{8})\.jsonl$/', $f, $m)) {
+            $dayTs = @strtotime(substr($m[1],0,4).'-'.substr($m[1],4,2).'-'.substr($m[1],6,2).' 00:00:00 UTC');
+            if ($dayTs !== false && $dayTs < $cutoff) @unlink($full);
+        } else if (preg_match('/^\.cnt_[a-f0-9]+_\d{10}$/', $f)) {
+            $cntFiles[] = $full;
+        } else if (preg_match('/^\.traffic_full_(\d{8})$/', $f, $m)) {
+            $dayTs = @strtotime(substr($m[1],0,4).'-'.substr($m[1],4,2).'-'.substr($m[1],6,2).' 00:00:00 UTC');
+            if ($dayTs !== false && $dayTs < $cutoff) @unlink($full);
+        }
+    }
+    if (count($cntFiles) > TRAFFIC_CNT_FILES_MAX) {
+        usort($cntFiles, function($a, $b) {
+            $ma = @filemtime($a); $mb = @filemtime($b);
+            if ($ma === false) $ma = 0;
+            if ($mb === false) $mb = 0;
+            return $ma - $mb;
+        });
+        $excess = count($cntFiles) - TRAFFIC_CNT_FILES_MAX;
+        for ($i = 0; $i < $excess; $i++) @unlink($cntFiles[$i]);
+    }
+}
+
+function traffic_htaccess_block() {
+    $hook = traffic_hook_path();
+    $hookEsc = str_replace('"', '\\"', $hook);
+    $lines = array(
+        TRAFFIC_MARKER_BEGIN,
+        '# This block is automatically managed by QL-Msync.',
+        '# It enables server access tracking so you can analyze traffic',
+        '# and detect potential DDoS attacks from the QL-Msync panel.',
+        '# DO NOT DELETE OR MODIFY THIS BLOCK MANUALLY.',
+        '# To disable tracking, use the panel: Server Manager -> Access Log.',
+        'php_value auto_prepend_file "' . $hookEsc . '"',
+        TRAFFIC_MARKER_END,
+    );
+    return implode("\n", $lines);
+}
+
+function htaccess_has_our_block($content) {
+    return (strpos($content, TRAFFIC_MARKER_BEGIN) !== false) && (strpos($content, TRAFFIC_MARKER_END) !== false);
+}
+function htaccess_strip_our_block($content) {
+    if (!htaccess_has_our_block($content)) return $content;
+    $lines = explode("\n", $content);
+    $out = array();
+    $inBlock = false;
+    foreach ($lines as $ln) {
+        if (!$inBlock && strpos($ln, TRAFFIC_MARKER_BEGIN) !== false) { $inBlock = true; continue; }
+        if ($inBlock && strpos($ln, TRAFFIC_MARKER_END) !== false) { $inBlock = false; continue; }
+        if ($inBlock) continue;
+        $out[] = $ln;
+    }
+    return implode("\n", $out);
+}
+function htaccess_has_other_prepend($content) {
+    $stripped = htaccess_strip_our_block($content);
+    if (preg_match('/^[ \t]*php_value[ \t]+auto_prepend_file/mi', $stripped)) return true;
+    return false;
+}
+function htaccess_extract_other_prepend_lines($content) {
+    $stripped = htaccess_strip_our_block($content);
+    $lines = array();
+    if (preg_match_all('/^[ \t]*php_value[ \t]+auto_prepend_file[^\n]*/mi', $stripped, $m)) {
+        foreach ($m[0] as $ln) $lines[] = trim($ln);
+    }
+    return $lines;
+}
+
+function traffic_backup_htaccess() {
+    $ht = traffic_htaccess_path();
+    if (!is_file($ht)) return null;
+    $content = @file_get_contents($ht);
+    if ($content === false) return null;
+    if (!ensure_traffic_dir()) return null;
+    $ts = time();
+    $name = 'htaccess_backup_' . $ts;
+    $target = traffic_dir() . '/' . $name;
+    if (@file_put_contents($target, $content) === false) return null;
+    @chmod($target, 0600);
+    $existing = glob(traffic_dir() . '/htaccess_backup_*') ?: array();
+    if (count($existing) > TRAFFIC_MAX_BACKUPS) {
+        sort($existing);
+        $excess = count($existing) - TRAFFIC_MAX_BACKUPS;
+        for ($i = 0; $i < $excess; $i++) @unlink($existing[$i]);
+    }
+    return $name;
+}
+
+function cmd_traffic_status() {
+    cleanup_old_traffic();
+    $hookExists = is_file(traffic_hook_path());
+    $ht = traffic_htaccess_path();
+    $htContent = is_file($ht) ? (string)@file_get_contents($ht) : '';
+    $hasBlock = htaccess_has_our_block($htContent);
+    $hasOther = htaccess_has_other_prepend($htContent);
+    $d = traffic_dir();
+    $days = array();
+    $totalSize = 0;
+    $todayCount = 0;
+    $today = gmdate('Ymd');
+    $fullDays = array();
+    if (is_dir($d)) {
+        $entries = @scandir($d) ?: array();
+        foreach ($entries as $f) {
+            if (preg_match('/^traffic_(\d{8})\.jsonl$/', $f, $m)) {
+                $p = $d . '/' . $f;
+                $sz = (int)@filesize($p);
+                $days[] = array('date' => $m[1], 'size' => $sz);
+                $totalSize += $sz;
+                if ($m[1] === $today) {
+                    $lines = 0;
+                    $fp = @fopen($p, 'rb');
+                    if ($fp) { while (!feof($fp)) { $ln = fgets($fp); if ($ln === false) break; if (trim($ln) !== '') $lines++; } fclose($fp); }
+                    $todayCount = $lines;
+                }
+            } else if (preg_match('/^\.traffic_full_(\d{8})$/', $f, $m)) {
+                $fullDays[] = $m[1];
+            }
+        }
+    }
+    usort($days, function($a, $b){ return strcmp($a['date'], $b['date']); });
+    return array(
+        'ok' => true,
+        'enabled' => $hasBlock && $hookExists,
+        'htaccess_has_block' => $hasBlock,
+        'htaccess_has_other_prepend' => $hasOther,
+        'hook_exists' => $hookExists,
+        'days' => $days,
+        'total_size' => $totalSize,
+        'today_count' => $todayCount,
+        'full_days' => $fullDays,
+        'retention_days' => TRAFFIC_RETENTION_DAYS,
+    );
+}
+
+function cmd_traffic_enable($args) {
+    if (!ensure_state_dir()) throw new Exception('E_STATE');
+    if (!ensure_traffic_dir()) throw new Exception('E_STATE');
+    if (is_link(traffic_hook_path())) throw new Exception('E_PROTECTED');
+
+    $hook = traffic_hook_path();
+    $hookContent = <<<'PHPHOOK'
+<?php
+// QL-Msync Traffic Hook - DO NOT DELETE MANUALLY.
+// This file is automatically created by QL-Msync manager.
+// It is invoked by .htaccess via auto_prepend_file before each PHP request.
+// It records incoming HTTP requests to help analyze traffic and detect DDoS.
+// To disable tracking, use the panel: Server Manager -> Access Log.
+if (!defined('MSYNC_TRAFFIC_HOOK_LOADED')) {
+    define('MSYNC_TRAFFIC_HOOK_LOADED', 1);
+    (function() {
+        try {
+            $baseDir = __DIR__;
+            $trafficDir = $baseDir . '/.msync_state/traffic';
+            if (!is_dir($trafficDir)) return;
+
+            $ip = isset($_SERVER['REMOTE_ADDR']) ? (string)$_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+            if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+                $parts = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
+                $ip = trim($parts[0]);
+            }
+            $now = time();
+            $day = gmdate('Ymd', $now);
+            $hour = gmdate('H', $now);
+            $logFile = $trafficDir . '/traffic_' . $day . '.jsonl';
+
+            if (is_file($logFile)) {
+                $sz = @filesize($logFile);
+                if ($sz !== false && $sz >= 104857600) {
+                    $fullMarker = $trafficDir . '/.traffic_full_' . $day;
+                    if (!is_file($fullMarker)) @touch($fullMarker);
+                    return;
+                }
+            }
+
+            $cntFile = $trafficDir . '/.cnt_' . md5($ip) . '_' . $day . $hour;
+            $cnt = (int)@file_get_contents($cntFile);
+            if ($cnt >= 1000) return;
+            @file_put_contents($cntFile, (string)($cnt + 1), LOCK_EX);
+
+            $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string)$_SERVER['HTTP_USER_AGENT'] : '';
+            if (strlen($ua) > 200) $ua = substr($ua, 0, 200);
+            $uri = isset($_SERVER['REQUEST_URI']) ? (string)$_SERVER['REQUEST_URI'] : '';
+            if (strlen($uri) > 500) $uri = substr($uri, 0, 500);
+            $ref = isset($_SERVER['HTTP_REFERER']) ? (string)$_SERVER['HTTP_REFERER'] : '';
+            if (strlen($ref) > 200) $ref = substr($ref, 0, 200);
+
+            $rec = array(
+                't'  => $now,
+                'ip' => $ip,
+                'm'  => isset($_SERVER['REQUEST_METHOD']) ? (string)$_SERVER['REQUEST_METHOD'] : '',
+                'u'  => $uri,
+                'ua' => $ua,
+                'r'  => $ref,
+            );
+            $line = json_encode($rec, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($line !== false) {
+                @file_put_contents($logFile, $line . "\n", FILE_APPEND | LOCK_EX);
+            }
+        } catch (Throwable $e) {}
+    })();
+}
+PHPHOOK;
+    if (@file_put_contents($hook, $hookContent) === false) throw new Exception('E_WRITE');
+    @chmod($hook, 0644);
+
+    $ht = traffic_htaccess_path();
+    $origContent = '';
+    if (is_file($ht)) {
+        $origContent = (string)@file_get_contents($ht);
+        if ($origContent === false) throw new Exception('E_IO');
+    }
+    if (htaccess_has_our_block($origContent)) {
+        return array('ok' => true, 'already_enabled' => true, 'hook_path' => $hook);
+    }
+    if (htaccess_has_other_prepend($origContent)) {
+        $lines = htaccess_extract_other_prepend_lines($origContent);
+        return array('ok' => false, 'err' => 'E_HTACCESS_CONFLICT', 'conflicts' => $lines);
+    }
+    $backupName = is_file($ht) ? traffic_backup_htaccess() : null;
+
+    $block = traffic_htaccess_block();
+    $new = $origContent;
+    if ($new !== '' && substr($new, -1) !== "\n") $new .= "\n";
+    $new .= "\n\n\n" . $block . "\n";
+    if (@file_put_contents($ht, $new, LOCK_EX) === false) throw new Exception('E_IO');
+    @chmod($ht, 0644);
+    return array('ok' => true, 'hook_path' => $hook, 'htaccess_appended' => true, 'backup_name' => $backupName);
+}
+
+function cmd_traffic_disable($args) {
+    $ht = traffic_htaccess_path();
+    if (!is_file($ht)) return array('ok' => true, 'already_disabled' => true);
+    $content = (string)@file_get_contents($ht);
+    if ($content === false) throw new Exception('E_IO');
+    if (!htaccess_has_our_block($content)) return array('ok' => true, 'already_disabled' => true);
+
+    traffic_backup_htaccess();
+    $lines = explode("\n", $content);
+    $out = array();
+    $inBlock = false;
+    $removedStart = -1;
+    foreach ($lines as $idx => $ln) {
+        if (!$inBlock && strpos($ln, TRAFFIC_MARKER_BEGIN) !== false) {
+            $inBlock = true; $removedStart = count($out); continue;
+        }
+        if ($inBlock && strpos($ln, TRAFFIC_MARKER_END) !== false) {
+            $inBlock = false; continue;
+        }
+        if ($inBlock) continue;
+        $out[] = $ln;
+    }
+    if ($removedStart > 0) {
+        $del = 0;
+        while ($removedStart - 1 >= 0 && $removedStart - 1 < count($out) && trim($out[$removedStart - 1]) === '' && $del < 3) {
+            array_splice($out, $removedStart - 1, 1);
+            $removedStart--; $del++;
+        }
+    }
+    $new = implode("\n", $out);
+    if (@file_put_contents($ht, $new, LOCK_EX) === false) throw new Exception('E_IO');
+    return array('ok' => true, 'block_removed' => true);
+}
+
+function traffic_scan_range($fromTs, $toTs, $granularity, $maxBytes) {
+    $d = traffic_dir();
+    if (!is_dir($d)) return array('points' => array(), 'total' => 0, 'unique_ips_total' => 0, 'scanned_bytes' => 0, 'truncated' => false);
+    $granSec = $granularity === 'day' ? 86400 : 3600;
+
+    $startDay = gmdate('Ymd', $fromTs);
+    $endDay = gmdate('Ymd', $toTs);
+    $needDays = array();
+    $t = @strtotime($startDay . ' 00:00:00 UTC');
+    $end = @strtotime($endDay . ' 00:00:00 UTC');
+    if ($t === false || $end === false) return array('points' => array(), 'total' => 0, 'unique_ips_total' => 0, 'scanned_bytes' => 0, 'truncated' => false);
+    while ($t <= $end) { $needDays[] = gmdate('Ymd', $t); $t += 86400; }
+
+    $files = array();
+    foreach ($needDays as $day) {
+        $p = $d . '/traffic_' . $day . '.jsonl';
+        if (!is_file($p)) continue;
+        $sz = (int)@filesize($p);
+        $files[] = array('path' => $p, 'size' => $sz, 'day' => $day);
+    }
+    $totalSize = 0; foreach ($files as $f) $totalSize += $f['size'];
+    $truncated = false;
+    while ($totalSize > $maxBytes && count($files) > 1) {
+        $old = array_shift($files);
+        $totalSize -= $old['size'];
+        $truncated = true;
+    }
+    if ($totalSize > $maxBytes) $truncated = true;
+
+    $points = array();
+    $scanned = 0;
+    $grandTotal = 0;
+    $allIps = array();
+
+    foreach ($files as $f) {
+        $fp = @fopen($f['path'], 'rb');
+        if (!$fp) continue;
+        while (($ln = fgets($fp)) !== false) {
+            $scanned += strlen($ln);
+            if ($scanned > $maxBytes) { $truncated = true; break 2; }
+            $ln = trim($ln);
+            if ($ln === '') continue;
+            $rec = @json_decode($ln, true);
+            if (!is_array($rec) || !isset($rec['t'])) continue;
+            $ts = (int)$rec['t'];
+            if ($ts < $fromTs || $ts > $toTs) continue;
+            $bucket = intdiv($ts, $granSec) * $granSec;
+            if (!isset($points[$bucket])) $points[$bucket] = array('count' => 0, 'ips' => array());
+            $points[$bucket]['count']++;
+            $ip = isset($rec['ip']) ? (string)$rec['ip'] : '';
+            if ($ip !== '') { $points[$bucket]['ips'][$ip] = 1; $allIps[$ip] = 1; }
+            $grandTotal++;
+        }
+        fclose($fp);
+    }
+
+    $out = array();
+    ksort($points);
+    foreach ($points as $ts => $v) {
+        $out[] = array(
+            't' => $ts,
+            'label' => $granularity === 'day' ? gmdate('Y-m-d', $ts) : gmdate('m-d H:00', $ts),
+            'count' => $v['count'],
+            'unique_ips' => count($v['ips']),
+        );
+    }
+
+    return array(
+        'points' => $out,
+        'total' => $grandTotal,
+        'unique_ips_total' => count($allIps),
+        'scanned_bytes' => $scanned,
+        'truncated' => $truncated,
+    );
+}
+
+function cmd_traffic_stats($args) {
+    $fromTs = isset($args['from_ts']) ? (int)$args['from_ts'] : (time() - 86400);
+    $toTs = isset($args['to_ts']) ? (int)$args['to_ts'] : time();
+    if ($toTs <= $fromTs) throw new Exception('E_ARG');
+    if ($toTs - $fromTs > 31 * 86400) $toTs = $fromTs + 31 * 86400;
+    $granularity = isset($args['granularity']) ? (string)$args['granularity'] : 'hour';
+    if ($granularity !== 'hour' && $granularity !== 'day') $granularity = 'hour';
+    $r = traffic_scan_range($fromTs, $toTs, $granularity, TRAFFIC_QUERY_MAX_BYTES);
+    $r['ok'] = true;
+    $r['from_ts'] = $fromTs;
+    $r['to_ts'] = $toTs;
+    $r['granularity'] = $granularity;
+    return $r;
+}
+
+function cmd_traffic_query($args) {
+    $fromTs = isset($args['from_ts']) ? (int)$args['from_ts'] : (time() - 86400);
+    $toTs = isset($args['to_ts']) ? (int)$args['to_ts'] : time();
+    if ($toTs <= $fromTs) throw new Exception('E_ARG');
+    if ($toTs - $fromTs > 31 * 86400) $toTs = $fromTs + 31 * 86400;
+    $filterIp = isset($args['ip']) ? trim((string)$args['ip']) : '';
+    $filterPath = isset($args['path']) ? trim((string)$args['path']) : '';
+    $limit = isset($args['limit']) ? (int)$args['limit'] : 200;
+    if ($limit <= 0) $limit = 200;
+    if ($limit > TRAFFIC_QUERY_MAX_RECORDS) $limit = TRAFFIC_QUERY_MAX_RECORDS;
+    $offset = isset($args['offset']) ? (int)$args['offset'] : 0;
+    if ($offset < 0) $offset = 0;
+
+    $d = traffic_dir();
+    $records = array();
+    $matched = 0;
+    $scanned = 0;
+    $truncated = false;
+
+    if (!is_dir($d)) return array('ok' => true, 'records' => array(), 'total' => 0, 'truncated' => false);
+
+    $needDays = array();
+    $t = @strtotime(gmdate('Ymd', $fromTs) . ' 00:00:00 UTC');
+    $end = @strtotime(gmdate('Ymd', $toTs) . ' 00:00:00 UTC');
+    if ($t === false || $end === false) throw new Exception('E_ARG');
+    while ($t <= $end) { $needDays[] = gmdate('Ymd', $t); $t += 86400; }
+
+    $files = array();
+    foreach ($needDays as $day) {
+        $p = $d . '/traffic_' . $day . '.jsonl';
+        if (is_file($p)) $files[] = array('path' => $p, 'size' => (int)@filesize($p));
+    }
+    $totalSize = 0; foreach ($files as $f) $totalSize += $f['size'];
+    while ($totalSize > TRAFFIC_QUERY_MAX_BYTES && count($files) > 1) {
+        $old = array_shift($files); $totalSize -= $old['size']; $truncated = true;
+    }
+    if ($totalSize > TRAFFIC_QUERY_MAX_BYTES) $truncated = true;
+
+    foreach ($files as $f) {
+        $fp = @fopen($f['path'], 'rb');
+        if (!$fp) continue;
+        while (($ln = fgets($fp)) !== false) {
+            $scanned += strlen($ln);
+            if ($scanned > TRAFFIC_QUERY_MAX_BYTES) { $truncated = true; break 2; }
+            $ln = trim($ln);
+            if ($ln === '') continue;
+            $rec = @json_decode($ln, true);
+            if (!is_array($rec) || !isset($rec['t'])) continue;
+            $ts = (int)$rec['t'];
+            if ($ts < $fromTs || $ts > $toTs) continue;
+            if ($filterIp !== '' && (!isset($rec['ip']) || stripos((string)$rec['ip'], $filterIp) === false)) continue;
+            if ($filterPath !== '' && (!isset($rec['u']) || stripos((string)$rec['u'], $filterPath) === false)) continue;
+            $matched++;
+            if ($matched <= $offset) continue;
+            if (count($records) >= $limit) continue;
+            $records[] = array(
+                't' => $ts,
+                'ip' => isset($rec['ip']) ? (string)$rec['ip'] : '',
+                'm' => isset($rec['m']) ? (string)$rec['m'] : '',
+                'u' => isset($rec['u']) ? (string)$rec['u'] : '',
+                'ua' => isset($rec['ua']) ? (string)$rec['ua'] : '',
+                'r' => isset($rec['r']) ? (string)$rec['r'] : '',
+            );
+        }
+        fclose($fp);
+    }
+    return array('ok' => true, 'records' => $records, 'total' => $matched, 'truncated' => $truncated, 'scanned_bytes' => $scanned);
+}
+
+/* ============================================================ 自更新 / 自备份 / 自毁 */
+function validate_php_syntax($content) { if (!function_exists('token_get_all')) throw new Exception('E_NO_TOKENIZER'); try { token_get_all($content, TOKEN_PARSE); } catch (Throwable $e) { throw new Exception('E_SYNTAX'); } }
+function atomic_replace_self($content) {
+    $selfPath = realpath(__FILE__); if ($selfPath === false) throw new Exception('E_SELF');
+    $dir = dirname($selfPath); $tmp = $dir . '/.mgr_selfupdate_' . bin2hex(random_bytes(8)) . '.tmp';
+    $w = @file_put_contents($tmp, $content); if ($w === false || $w !== strlen($content)) { @unlink($tmp); throw new Exception('E_WRITE'); }
+    @chmod($tmp, 0644); if (!@rename($tmp, $selfPath)) { @unlink($tmp); throw new Exception('E_RENAME'); }
+    if (function_exists('opcache_invalidate')) @opcache_invalidate($selfPath, true);
+    return $selfPath;
+}
+function backup_candidates() {
+    $c = array();
+    $s = realpath(STATE_DIR); if ($s !== false) $c[] = $s;
+    $t = realpath(MSYNC_TEMP_DIR); if ($t !== false) $c[] = $t;
+    $a = realpath(ADMIN_DIR); if ($a !== false) $c[] = $a;
+    return $c;
+}
+function cmd_self_backup() {
+    if (!ensure_state_dir()) throw new Exception('E_STATE');
+    $ts = time(); $name = 'manager_backup_' . $ts . '.php'; $target = STATE_DIR . '/' . $name;
+    $selfPath = realpath(__FILE__); if ($selfPath === false) throw new Exception('E_SELF');
+    foreach (backup_candidates() as $bd) {
+        $existing = glob($bd . '/manager_backup_*.php') ?: array();
+        if (count($existing) >= 10) {
+            sort($existing);
+            foreach (array_slice($existing, 0, count($existing)-9) as $f) @unlink($f);
+        }
+    }
+    if (!@copy($selfPath, $target)) throw new Exception('E_BACKUP_COPY');
+    @chmod($target, 0600);
+    return array('ok'=>true,'name'=>$name,'size'=>(int)@filesize($target),'ts'=>$ts);
+}
+function cmd_self_update($args) {
+    $contentB64 = isset($args['content_b64']) ? (string)$args['content_b64'] : '';
+    $sha256 = isset($args['sha256']) ? strtolower((string)$args['sha256']) : '';
+    $content = base64_decode($contentB64, true);
+    if ($content === false || strlen($content) < 5000 || strlen($content) > MAX_UPDATE_SIZE) throw new Exception('E_SIZE');
+    if (!preg_match('/^[a-f0-9]{64}$/', $sha256)) throw new Exception('E_ARG');
+    if (!hash_equals(hash('sha256', $content), $sha256)) throw new Exception('E_INTEGRITY');
+    if (strpos($content, '<?php') !== 0) throw new Exception('E_HEADER');
+    $keyLine = "define('MGR_KEY_B64', '" . MGR_KEY_B64 . "')";
+    if (strpos($content, $keyLine) === false) throw new Exception('E_KEY_MISMATCH');
+    if (!preg_match("/define\\('MGR_VERSION',\\s*(\\d+)\\)/", $content, $m)) throw new Exception('E_VERSION');
+    $newVersion = (int)$m[1]; if ($newVersion < 8) throw new Exception('E_VERSION_LOW');
+    foreach (array('function cmd_self_backup(','function cmd_self_update(','function cmd_restore_backup(','function cmd_cleanup_backup(','function cmd_self_delete(') as $fn) if (strpos($content, $fn) === false) throw new Exception('E_FINGERPRINT');
+    validate_php_syntax($content);
+    if (!ensure_state_dir()) throw new Exception('E_STATE');
+    $lock = STATE_DIR . '/selfupdate.lock'; $fp = @fopen($lock, 'c'); if (!$fp) throw new Exception('E_LOCK');
+    if (!@flock($fp, LOCK_EX | LOCK_NB)) { @fclose($fp); throw new Exception('E_BUSY'); }
+    try {
+        $selfPath = realpath(__FILE__); if ($selfPath === false) throw new Exception('E_SELF');
+        $tmpBackup = STATE_DIR . '/self_update_prev_' . time() . '.php';
+        if (!@copy($selfPath, $tmpBackup)) throw new Exception('E_BACKUP_FAIL');
+        @chmod($tmpBackup, 0600);
+        foreach (array(STATE_DIR, MSYNC_TEMP_DIR) as $bd) {
+            if (!is_dir($bd)) continue;
+            $old = glob($bd . '/self_update_prev_*.php') ?: array();
+            if (count($old) > 5) { sort($old); foreach (array_slice($old, 0, count($old)-5) as $f) @unlink($f); }
+        }
+        atomic_replace_self($content);
+        return array('ok'=>true,'size'=>strlen($content),'new_version'=>$newVersion,'tmp_backup'=>basename($tmpBackup));
+    } finally { @flock($fp, LOCK_UN); @fclose($fp); }
+}
+function cmd_restore_backup($args) {
+    $name = isset($args['name']) ? (string)$args['name'] : '';
+    if (!preg_match('/^manager_backup_[0-9]{9,13}\.php$/', $name)) throw new Exception('E_ARG');
+    $found = null;
+    foreach (backup_candidates() as $bd) {
+        $p = $bd . DIRECTORY_SEPARATOR . $name;
+        $r = realpath($p);
+        if ($r === false || !is_file($r) || is_link($r)) continue;
+        if (strpos($r . DIRECTORY_SEPARATOR, $bd . DIRECTORY_SEPARATOR) !== 0) continue;
+        $found = $r; break;
+    }
+    if ($found === null) throw new Exception('E_NOENT');
+    $content = @file_get_contents($found); if ($content === false || strlen($content) < 5000) throw new Exception('E_READ');
+    validate_php_syntax($content); atomic_replace_self($content);
+    return array('ok'=>true,'restored_from'=>$name);
+}
+function cmd_cleanup_backup($args) {
+    $name = isset($args['name']) ? (string)$args['name'] : '';
+    if (!preg_match('/^manager_backup_[0-9]{9,13}\.php$/', $name)) throw new Exception('E_ARG');
+    $existed = false; $deleted = false;
+    $selfReal = realpath(__FILE__);
+    foreach (backup_candidates() as $bd) {
+        $p = $bd . DIRECTORY_SEPARATOR . $name;
+        $r = realpath($p);
+        if ($r === false || !is_file($r)) continue;
+        $existed = true;
+        if ($selfReal !== false && $r === $selfReal) continue;
+        if (strpos($r . DIRECTORY_SEPARATOR, $bd . DIRECTORY_SEPARATOR) !== 0) continue;
+        if (@unlink($r)) $deleted = true;
+    }
+    return array('ok'=>true,'existed'=>$existed,'deleted'=>$deleted);
+}
+function cmd_self_delete() {
+    $selfPath = realpath(__FILE__); if ($selfPath === false) throw new Exception('E_SELF');
+    $adminReal = realpath(ADMIN_DIR); if ($adminReal === false || dirname($selfPath) !== $adminReal) throw new Exception('E_PATH');
+    $hookPath = $adminReal . DIRECTORY_SEPARATOR . TRAFFIC_HOOK_BASENAME;
+    register_shutdown_function(function() use ($selfPath, $hookPath) {
+        @unlink($hookPath);
+        @unlink($selfPath);
+    });
+    return array('ok'=>true,'deleted'=>true,'note'=>'manager.php 与流量 hook 脚本将在响应完成后删除');
+}
+function self_rrmdir($dir, $rootBound) {
+    $realDir = @realpath($dir);
+    if ($realDir === false || !path_inside($realDir, $rootBound)) throw new Exception('E_PATH');
+    $dh = @opendir($realDir); if (!$dh) throw new Exception('E_IO');
+    while (($f = readdir($dh)) !== false) {
+        if ($f === '.' || $f === '..') continue;
+        $full = $realDir . '/' . $f;
+        $lst = @lstat($full);
+        if ($lst === false) continue;
+        if (($lst['mode'] & 0170000) === 0120000) { @unlink($full); continue; }
+        if (($lst['mode'] & 0170000) === 0040000) {
+            $rr = @realpath($full);
+            if ($rr === false || !path_inside($rr, $rootBound)) continue;
+            try { self_rrmdir($rr, $rootBound); } catch (Throwable $e) {}
+        } else { @unlink($full); }
+    }
+    closedir($dh);
+    @rmdir($realDir);
+}
+function cmd_self_delete_dir() {
+    $selfPath = realpath(__FILE__); $adminPath = realpath(ADMIN_DIR);
+    if ($selfPath === false || $adminPath === false) throw new Exception('E_SELF');
+    if (dirname($selfPath) !== $adminPath) throw new Exception('E_PATH');
+    register_shutdown_function(function() use ($selfPath, $adminPath) {
+        try {
+            $entries = @scandir($adminPath) ?: array();
+            foreach ($entries as $f) {
+                if ($f === '.' || $f === '..') continue;
+                $full = $adminPath . '/' . $f;
+                if ($full === $selfPath) continue;
+                $lst = @lstat($full);
+                if ($lst === false) continue;
+                if (($lst['mode'] & 0170000) === 0120000) { @unlink($full); continue; }
+                if (($lst['mode'] & 0170000) === 0040000) { self_rrmdir($full, $adminPath); }
+                else { @unlink($full); }
+            }
+            @unlink($selfPath);
+            @rmdir($adminPath);
+        } catch (Throwable $e) {}
+    });
+    return array('ok'=>true,'deleted'=>true,'note'=>'管理目录将在响应完成后递归删除');
+}
+
+/* ============================================================ dispatch */
+function dispatch($cmd, $args) {
+    $ok = true; $err = '';
+    try {
+        switch ($cmd) {
+            case 'ping': return cmd_ping();
+            case 'list': return cmd_list($args);
+            case 'stat': return cmd_stat($args);
+            case 'read': return cmd_read($args);
+            case 'read_chunk': return cmd_read_chunk($args);
+            case 'write': return cmd_write($args);
+            case 'mkdir': return cmd_mkdir($args);
+            case 'delete': return cmd_delete($args);
+            case 'delete_multi': return cmd_delete_multi($args);
+            case 'rename': return cmd_rename($args);
+            case 'copy': return cmd_copy($args);
+            case 'move': return cmd_move($args);
+            case 'tree': return cmd_tree($args);
+            case 'zip': return cmd_zip($args);
+            case 'zip_multi': return cmd_zip_multi($args);
+            case 'zip_read': return cmd_zip_read($args);
+            case 'zip_delete': return cmd_zip_delete($args);
+            case 'tmp_info': return cmd_tmp_info();
+            case 'tmp_cleanup': return cmd_tmp_cleanup($args);
+            case 'sys_tmp_scan': return cmd_sys_tmp_scan($args);
+            case 'sys_tmp_cleanup': return cmd_sys_tmp_cleanup($args);
+            case 'audit_list': return cmd_audit_list();
+            case 'audit_read': return cmd_audit_read($args);
+            case 'traffic_status': return cmd_traffic_status();
+            case 'traffic_enable': return cmd_traffic_enable($args);
+            case 'traffic_disable': return cmd_traffic_disable($args);
+            case 'traffic_stats': return cmd_traffic_stats($args);
+            case 'traffic_query': return cmd_traffic_query($args);
+            case 'self_backup': return cmd_self_backup();
+            case 'self_update': return cmd_self_update($args);
+            case 'restore_backup': return cmd_restore_backup($args);
+            case 'cleanup_backup': return cmd_cleanup_backup($args);
+            case 'self_delete': return cmd_self_delete();
+            case 'self_delete_dir': return cmd_self_delete_dir();
+            default: throw new Exception('E_CMD');
+        }
+    } catch (Throwable $ex) { $ok = false; $err = $ex->getMessage(); throw $ex; }
+    finally {
+        static $auditCmds = array('write','delete','delete_multi','rename','mkdir','copy','move','zip','zip_multi','zip_delete','self_backup','self_update','restore_backup','cleanup_backup','self_delete','self_delete_dir','tmp_cleanup','sys_tmp_cleanup','traffic_enable','traffic_disable');
+        if (in_array($cmd, $auditCmds, true)) {
+            $data = array('cmd'=>$cmd, 'ok'=>$ok ? 1 : 0);
+            if ($err) $data['err'] = $err;
+            if (isset($args['path'])) $data['path'] = $args['path'];
+            if (isset($args['from'])) $data['from'] = $args['from'];
+            if (isset($args['to'])) $data['to'] = $args['to'];
+            if (isset($args['name'])) $data['name'] = $args['name'];
+            if (isset($args['handle'])) $data['handle'] = $args['handle'];
+            if (isset($args['paths']) && is_array($args['paths'])) $data['count'] = count($args['paths']);
+            if (isset($args['items']) && is_array($args['items'])) $data['count'] = count($args['items']);
+            audit_event('CMD', $data);
+        }
+    }
+}
+
+/* ============================================================ handle */
+function handle() {
+    /* ---------- 未认证请求限速（入口只读检查，防审计压制） ---------- */
+    $__real_ip = get_real_ip();
+    if (!unauth_gate($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+
+    $clen = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+    if ($clen > MAX_BODY) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('AUTH_FAIL', array('reason'=>'body_too_large','len'=>$clen)); http_response_code(413); exit;
+    }
+    if ($clen <= 0) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        http_response_code(400); exit;
+    }
+    $raw = @file_get_contents('php://input', false, null, 0, MAX_BODY + 1);
+    if ($raw === false || strlen($raw) > MAX_BODY) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        http_response_code(413); exit;
+    }
+    $env = json_decode($raw, true);
+    if (!is_array($env) || !isset($env['n'], $env['d'], $env['m'])) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        http_response_code(400); exit;
+    }
+    $n = base64_decode($env['n'], true); $d = base64_decode($env['d'], true); $m = base64_decode($env['m'], true);
+    if ($n === false || $d === false || $m === false || strlen($n) !== 12) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        http_response_code(400); exit;
+    }
+    $expect = hash_hmac('sha256', $n . $d, k_mac(), true);
+    if (!hash_equals($expect, $m)) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('AUTH_FAIL', array('reason'=>'mac')); http_response_code(403); exit;
+    }
+    $outer_plain = aes_dec(k_outer(), $n, $d);
+    if ($outer_plain === false || strlen($outer_plain) < 28) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('AUTH_FAIL', array('reason'=>'outer')); http_response_code(403); exit;
+    }
+    $inner_plain = aes_dec(k_inner(), substr($outer_plain, 0, 12), substr($outer_plain, 12));
+    if ($inner_plain === false) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('AUTH_FAIL', array('reason'=>'inner')); http_response_code(403); exit;
+    }
+    $req = json_decode($inner_plain, true);
+    if (!is_array($req) || !isset($req['cmd'], $req['ts'], $req['rid'])) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        http_response_code(400); exit;
+    }
+    $now = time(); $reqTs = (int)$req['ts'];
+    if ($reqTs < $now - REQUEST_MAX_AGE || $reqTs > $now + FUTURE_TS_TOLERANCE) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('TIME_FAIL', array('cmd'=>$req['cmd'],'ts'=>$reqTs,'now'=>$now));
+        return fail('E_TIME');
+    }
+    if (!check_rid((string)$req['rid'], $reqTs)) {
+        if (!record_unauth_failure($__real_ip)) { header('Retry-After: 60'); http_response_code(429); exit; }
+        audit_event('REPLAY', array('cmd'=>$req['cmd'],'rid'=>$req['rid']));
+        return fail('E_REPLAY');
+    }
+    if (!check_rate()) { audit_event('RATE_FAIL', array('cmd'=>$req['cmd'])); return fail('E_RATE'); }
+    clear_unauth_count($__real_ip);
+
+    cleanup_state_if_needed();
+    cleanup_msync_temp_if_needed();
+    cleanup_old_traffic();
+    try {
+        $args = isset($req['args']) && is_array($req['args']) ? $req['args'] : array();
+        $result = dispatch((string)$req['cmd'], $args);
+        send_encrypted(array('r' => $result));
+    } catch (Throwable $ex) {
+        $code = $ex->getMessage();
+        if (!preg_match('/^E_[A-Z_]+$/', $code)) $code = 'E_SERVER';
+        fail($code);
+    }
+}
+
+if (!function_exists('openssl_encrypt')) { http_response_code(500); exit; }
+handle();

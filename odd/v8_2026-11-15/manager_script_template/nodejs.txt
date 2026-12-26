@@ -1,0 +1,1214 @@
+#!/usr/bin/env node
+'use strict';
+const http = require('http'); const fs = require('fs'); const path = require('path');
+const crypto = require('crypto'); const os = require('os'); const child_process = require('child_process');
+const vm = require('vm');
+const MGR_KEY_B64 = '{{KEY_B64}}';
+const ROOT_DIR = path.resolve(__dirname, '..'); const ADMIN_DIR = __dirname;
+const HOST = '127.0.0.1'; const PORT = 8123;
+const MAX_BODY = 25 * 1024 * 1024; const MAX_READ_SIZE = 2 * 1024 * 1024;
+const MAX_APPEND_READ = 100 * 1024 * 1024;
+const RATE_LIMIT_PER_MIN = 2000; const REQUEST_MAX_AGE = 300; const MGR_VERSION = 8;
+const TMP_SIZE_LIMIT = 5 * 1024 * 1024; const TMP_CHECK_INTERVAL = 60;
+const FUTURE_TS_TOLERANCE = 30;
+const AUDIT_MAX_DAYS = 10; const AUDIT_DAILY_LIMIT = 10 * 1024 * 1024; const AUDIT_READ_CHUNK = 256 * 1024;
+const RIDS_MAX_ENTRIES = 10000;
+const RATE_FILES_MAX = 1000;
+const SYSTMP_MAX_ENTRIES = 100000;
+const SYSTMP_MAX_SECONDS = 30;
+const TREE_HASH_MAX_BYTES = 1024 * 1024 * 1024;
+const TREE_HASH_MAX_FILES = 50000;
+const ZIP_MULTI_MAX_PATHS = 1000;
+const DELETE_MULTI_MAX_PATHS = 1000;
+const MAX_UPDATE_SIZE = 300 * 1024;
+const K = Buffer.from(MGR_KEY_B64, 'base64');
+function hkdf(ikm, info) { const prk = crypto.createHmac('sha256', Buffer.alloc(32)).update(ikm).digest(); let t = Buffer.alloc(0), okm = Buffer.alloc(0), i = 1; while (okm.length < 32) { const h = crypto.createHmac('sha256', prk); h.update(t); h.update(info); h.update(Buffer.from([i])); t = h.digest(); okm = Buffer.concat([okm, t]); i++; } return okm.slice(0, 32); }
+const K_INNER = hkdf(K, Buffer.from('msync/inner')); const K_OUTER = hkdf(K, Buffer.from('msync/outer')); const K_MAC = hkdf(K, Buffer.from('msync/mac'));
+function aesEnc(key, nonce, plain) { const c = crypto.createCipheriv('aes-256-gcm', key, nonce); const ct = Buffer.concat([c.update(plain), c.final()]); return Buffer.concat([ct, c.getAuthTag()]); }
+function aesDec(key, nonce, data) { if (data.length < 16) return null; const tag = data.slice(-16), ct = data.slice(0, -16); try { const d = crypto.createDecipheriv('aes-256-gcm', key, nonce); d.setAuthTag(tag); return Buffer.concat([d.update(ct), d.final()]); } catch { return null; } }
+function sendEncrypted(res, data) { const plain = Buffer.from(JSON.stringify(data)); const inN = crypto.randomBytes(12); const inC = aesEnc(K_INNER, inN, plain); const outPlain = Buffer.concat([inN, inC]); const outN = crypto.randomBytes(12); const outC = aesEnc(K_OUTER, outN, outPlain); const mac = crypto.createHmac('sha256', K_MAC).update(Buffer.concat([outN, outC])).digest(); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ n: outN.toString('base64'), d: outC.toString('base64'), m: mac.toString('base64') })); }
+const STATE_DIR = path.join(ADMIN_DIR, '.msync_state');
+const MSYNC_TEMP_DIR = path.join(ADMIN_DIR, '.msync_temp');
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
+
+function ensureDirMode(dir) {
+    let st; try { st = fs.lstatSync(dir); } catch { st = null; }
+    if (st) {
+        if (st.isSymbolicLink()) return false;
+        if (!st.isDirectory()) return false;
+        const st2 = fs.statSync(dir);
+        if (typeof process.getuid === 'function' && process.getuid() !== 0 && st2.uid !== process.getuid()) return false;
+        if ((st2.mode & 0o077) !== 0) return false;
+        return true;
+    }
+    try {
+        fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+        fs.writeFileSync(path.join(dir, 'index.html'), '');
+        fs.writeFileSync(path.join(dir, '.htaccess'), 'Require all denied\nDeny from all\n');
+        try { fs.chmodSync(dir, 0o700); } catch {}
+        return true;
+    } catch { return false; }
+}
+function ensureStateDir() { return ensureDirMode(STATE_DIR); }
+function ensureMsyncTempDir() { return ensureDirMode(MSYNC_TEMP_DIR); }
+
+/* ---------------- 安全文件读写（lstat + realpath + fstat dev/ino 校验，防 TOCTOU） ---------------- */
+function safeOpenRead(abs, maxBytes) {
+    const lst = fs.lstatSync(abs);  // 若不存在会抛 ENOENT
+    if (lst.isSymbolicLink()) throw new Error('E_PROTECTED');
+    if (!lst.isFile()) throw new Error('E_NOFILE');
+    if (maxBytes > 0 && lst.size > maxBytes) throw new Error('E_TOOBIG');
+    const real = fs.realpathSync(abs);
+    if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/')) && real !== ROOT_DIR) throw new Error('E_PATH');
+    let fd;
+    try { fd = fs.openSync(real, fs.constants.O_RDONLY | O_NOFOLLOW); }
+    catch (e) { if (e.code === 'ELOOP') throw new Error('E_PROTECTED'); if (e.code === 'ENOENT') throw new Error('E_NOENT'); throw new Error('E_IO'); }
+    let fst;
+    try { fst = fs.fstatSync(fd); } catch { try { fs.closeSync(fd); } catch {} throw new Error('E_IO'); }
+    if (fst.dev !== lst.dev || fst.ino !== lst.ino) { try { fs.closeSync(fd); } catch {} throw new Error('E_PROTECTED'); }
+    return { fd, size: fst.size };
+}
+function safeOpenAppend(abs) {
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink()) throw new Error('E_PROTECTED');
+    if (!lst.isFile()) throw new Error('E_ISDIR');
+    const real = fs.realpathSync(abs);
+    if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/'))) throw new Error('E_PATH');
+    let fd;
+    try { fd = fs.openSync(real, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW); }
+    catch (e) { if (e.code === 'ELOOP') throw new Error('E_PROTECTED'); if (e.code === 'ENOENT') throw new Error('E_NOENT'); throw new Error('E_IO'); }
+    let fst;
+    try { fst = fs.fstatSync(fd); } catch { try { fs.closeSync(fd); } catch {} throw new Error('E_IO'); }
+    if (fst.dev !== lst.dev || fst.ino !== lst.ino) { try { fs.closeSync(fd); } catch {} throw new Error('E_PROTECTED'); }
+    return fd;
+}
+
+/* ---------------- STATE_DIR 懒清理 ---------------- */
+function stateDirSizeTmpOnly() {
+    let total = 0;
+    try {
+        for (const f of fs.readdirSync(STATE_DIR)) {
+            if (f.startsWith('audit_')) continue;
+            if (f === 'rids.json' || f === '.lastcheck' || f === 'index.html' || f === '.htaccess') continue;
+            if (f === 'rids.lock' || f === 'r.lock' || f === 'selfupdate.lock') continue;
+            if (f.startsWith('manager_backup_')) continue;
+            if (f.startsWith('self_update_prev_')) continue;
+            try { const st = fs.statSync(path.join(STATE_DIR, f)); if (st.isFile()) total += st.size; } catch {}
+        }
+    } catch {}
+    return total;
+}
+function cleanupStateIfNeeded() {
+    try {
+        const mark = path.join(STATE_DIR, '.lastcheck'); const now = Math.floor(Date.now() / 1000);
+        try { const st = fs.statSync(mark); if (now - Math.floor(st.mtimeMs / 1000) < TMP_CHECK_INTERVAL) return; } catch {}
+        try { fs.writeFileSync(mark, ''); } catch {}
+        if (stateDirSizeTmpOnly() <= TMP_SIZE_LIMIT) return;
+        try { for (const f of fs.readdirSync(STATE_DIR)) if (/^r_[a-f0-9]+\.json$/.test(f)) { try { fs.unlinkSync(path.join(STATE_DIR, f)); } catch {} } } catch {}
+    } catch {}
+}
+
+/* ---------------- MSYNC_TEMP 全清（不做白名单） ---------------- */
+function msyncTempSize() {
+    let total = 0;
+    try {
+        for (const f of fs.readdirSync(MSYNC_TEMP_DIR)) {
+            if (f === '.lastcheck' || f === 'index.html' || f === '.htaccess') continue;
+            try { const st = fs.lstatSync(path.join(MSYNC_TEMP_DIR, f)); if (st.isFile() && !st.isSymbolicLink()) total += st.size; } catch {}
+        }
+    } catch {}
+    return total;
+}
+function cleanupMsyncTempAll(removeDir) {
+    let deleted = 0, freed = 0;
+    if (!fs.existsSync(MSYNC_TEMP_DIR)) return { deleted, freed };
+    try {
+        for (const f of fs.readdirSync(MSYNC_TEMP_DIR)) {
+            if (f === 'index.html' || f === '.htaccess') continue;
+            const p = path.join(MSYNC_TEMP_DIR, f);
+            try {
+                const st = fs.lstatSync(p);
+                if (st.isSymbolicLink()) { fs.unlinkSync(p); continue; }
+                if (!st.isFile()) continue;
+                const sz = st.size;
+                fs.unlinkSync(p); deleted++; freed += sz;
+            } catch {}
+        }
+    } catch {}
+    if (removeDir) {
+        try {
+            for (const f of fs.readdirSync(MSYNC_TEMP_DIR)) {
+                const p = path.join(MSYNC_TEMP_DIR, f);
+                try { const st = fs.lstatSync(p); if (st.isDirectory() && !st.isSymbolicLink()) safeRrmdir(p, MSYNC_TEMP_DIR); } catch {}
+            }
+            try { fs.unlinkSync(path.join(MSYNC_TEMP_DIR, 'index.html')); } catch {}
+            try { fs.unlinkSync(path.join(MSYNC_TEMP_DIR, '.htaccess')); } catch {}
+            try { fs.rmdirSync(MSYNC_TEMP_DIR); } catch {}
+        } catch {}
+    }
+    return { deleted, freed };
+}
+function cleanupMsyncTempIfNeeded() {
+    try {
+        if (!fs.existsSync(MSYNC_TEMP_DIR)) return;
+        const mark = path.join(MSYNC_TEMP_DIR, '.lastcheck'); const now = Math.floor(Date.now() / 1000);
+        try { const st = fs.statSync(mark); if (now - Math.floor(st.mtimeMs / 1000) < TMP_CHECK_INTERVAL) return; } catch {}
+        try { fs.writeFileSync(mark, ''); } catch {}
+        if (msyncTempSize() <= TMP_SIZE_LIMIT) return;
+        cleanupMsyncTempAll(false);
+    } catch {}
+}
+
+/* ---------------- 审计 ---------------- */
+function cleanupOldAudit() {
+    let files = [];
+    try { files = fs.readdirSync(STATE_DIR).filter(f => /^audit_\d{8}\.log$/.test(f)).sort(); } catch { return; }
+    if (files.length <= AUDIT_MAX_DAYS) return;
+    const excess = files.length - AUDIT_MAX_DAYS;
+    for (let i = 0; i < excess; i++) { try { fs.unlinkSync(path.join(STATE_DIR, files[i])); } catch {} }
+}
+function auditEvent(event, data) {
+    if (!ensureStateDir()) return;
+    const d = new Date(); const dateStr = d.getUTCFullYear().toString() + String(d.getUTCMonth() + 1).padStart(2, '0') + String(d.getUTCDate()).padStart(2, '0');
+    const log = path.join(STATE_DIR, 'audit_' + dateStr + '.log');
+    try {
+        let size = 0;
+        try { size = fs.statSync(log).size; } catch {}
+        if (size >= AUDIT_DAILY_LIMIT) {
+            const marker = path.join(STATE_DIR, '.audit_full_' + dateStr);
+            try { fs.accessSync(marker); } catch { try { fs.writeFileSync(marker, ''); fs.appendFileSync(log, '[AUDIT DAILY LIMIT REACHED]\n'); } catch {} }
+            return;
+        }
+        const parts = ['ts=' + d.toISOString(), 'ev=' + event];
+        if (data) for (const k of Object.keys(data)) { let s = String(data[k]).replace(/[ \n\r\t]/g, '_'); if (s.length > 200) s = s.slice(0, 200); parts.push(k + '=' + s); }
+        fs.appendFileSync(log, parts.join(' ') + '\n');
+        cleanupOldAudit();
+    } catch {}
+}
+function checkRid(rid, reqTs) {
+    if (!/^[a-f0-9]{32}$/.test(rid)) return false;
+    if (!ensureStateDir()) return true;
+    const f = path.join(STATE_DIR, 'rids.json');
+    let data = {}; try { data = JSON.parse(fs.readFileSync(f, 'utf8')) || {}; } catch {}
+    const now = Math.floor(Date.now() / 1000);
+    const expiry = Math.max(now, parseInt(reqTs, 10) || 0) + REQUEST_MAX_AGE + 60;
+    const keep = {};
+    for (const k of Object.keys(data)) if (typeof data[k] === 'number' && data[k] > now) keep[k] = data[k];
+    if (keep[rid]) return false;
+    keep[rid] = expiry;
+    const keys = Object.keys(keep);
+    if (keys.length > RIDS_MAX_ENTRIES) { keys.sort((a, b) => keep[a] - keep[b]); const drop = keys.length - RIDS_MAX_ENTRIES; for (let i = 0; i < drop; i++) delete keep[keys[i]]; }
+    try { fs.writeFileSync(f, JSON.stringify(keep)); } catch {}
+    return true;
+}
+function checkRate(ip) {
+    if (!ensureStateDir()) return true;
+    const f = path.join(STATE_DIR, 'r_' + crypto.createHash('sha256').update(ip).digest('hex') + '.json');
+    const now = Math.floor(Date.now() / 1000);
+    let d = { t: now, n: 0 };
+    try { const tmp = JSON.parse(fs.readFileSync(f, 'utf8')); if (tmp && tmp.t) d = tmp; } catch {}
+    if (now - d.t >= 60) d = { t: now, n: 0 };
+    d.n = (d.n || 0) + 1;
+    try { fs.writeFileSync(f, JSON.stringify(d)); } catch {}
+    try {
+        const files = fs.readdirSync(STATE_DIR).filter(x => /^r_[a-f0-9]+\.json$/.test(x));
+        if (files.length > RATE_FILES_MAX) {
+            const list = files.map(n => { let mt = 0; try { mt = fs.statSync(path.join(STATE_DIR, n)).mtimeMs; } catch {} return { n, mt }; });
+            list.sort((a, b) => a.mt - b.mt);
+            const excess = list.length - RATE_FILES_MAX;
+            for (let i = 0; i < excess; i++) { try { fs.unlinkSync(path.join(STATE_DIR, list[i].n)); } catch {} }
+        }
+    } catch {}
+    return d.n <= RATE_LIMIT_PER_MIN;
+}
+
+/* ---------------- 路径安全 + 安全递归删除 ---------------- */
+function pathInside(p, root) { p = p.replace(/\\/g, '/'); root = root.replace(/\\/g, '/').replace(/\/+$/, ''); return p === root || p.startsWith(root + '/'); }
+function nearestExisting(p) { while (!fs.existsSync(p) && !isSymlink(p)) { const parent = path.dirname(p); if (parent === p) return null; p = parent; } return p; }
+function isSymlink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } }
+function safePath(rel) { rel = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); if (!rel) return ROOT_DIR; const parts = rel.split('/').filter(p => p && p !== '.'); for (const p of parts) if (p === '..' || p.indexOf('\0') >= 0) throw new Error('E_PATH'); const abs = path.join(ROOT_DIR, ...parts); if (fs.existsSync(abs)) { const real = fs.realpathSync(abs); if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/')) && real !== ROOT_DIR) throw new Error('E_PATH'); return real; } const nearest = nearestExisting(abs); if (!nearest) throw new Error('E_PATH'); const real = fs.realpathSync(nearest); if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/')) && real !== ROOT_DIR) throw new Error('E_PATH'); return abs; }
+function relPath(abs) { abs = abs.replace(/\\/g, '/'); const root = ROOT_DIR.replace(/\\/g, '/'); if (abs === root) return '/'; if (abs.startsWith(root + '/')) return abs.slice(root.length); return abs; }
+function isProtected(abs) { const a = abs.replace(/\\/g, '/'); const ad = ADMIN_DIR.replace(/\\/g, '/'); return a === ad || a.startsWith(ad + '/'); }
+
+/* 每层 lstat + realpath 校验，防止 symlink 跟随 */
+function safeRrmdir(dir, rootBound) {
+    const realDir = fs.realpathSync(dir);
+    if (!pathInside(realDir.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/')) && realDir !== rootBound) throw new Error('E_PATH');
+    for (const name of fs.readdirSync(realDir)) {
+        const full = path.join(realDir, name);
+        if (isProtected(full)) throw new Error('E_PROTECTED');
+        let st; try { st = fs.lstatSync(full); } catch { continue; }
+        if (st.isSymbolicLink()) { try { fs.unlinkSync(full); } catch {} continue; }
+        if (st.isDirectory()) {
+            let rr; try { rr = fs.realpathSync(full); } catch { continue; }
+            if (!pathInside(rr.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/')) && rr !== rootBound) throw new Error('E_PATH');
+            safeRrmdir(rr, rootBound);
+        } else { try { fs.unlinkSync(full); } catch {} }
+    }
+    fs.rmdirSync(realDir);
+}
+
+/* ---------------- sysinfo ---------------- */
+function runCmd(args) { try { const r = child_process.spawnSync(args[0], args.slice(1), { encoding: 'utf8', timeout: 3000 }); if (r.status === 0 && typeof r.stdout === 'string') return r.stdout; } catch {} return null; }
+function sysinfoDisk() { try { if (typeof fs.statfsSync === 'function') { const st = fs.statfsSync(ROOT_DIR); const total = Number(st.bsize) * Number(st.blocks), free = Number(st.bsize) * Number(st.bfree); if (total > 0) return { total, free, used: total - free }; } } catch {} return null; }
+function sysinfoMemCgroup() { try { if (fs.existsSync('/sys/fs/cgroup/memory.max')) { const max = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim(); const cur = fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim(); if (/^\d+$/.test(max) && /^\d+$/.test(cur)) { const t = Number(max), u = Number(cur); if (t > 0 && t < Number.MAX_SAFE_INTEGER / 2) return { total: t, used: u, free: Math.max(0, t - u) }; } } } catch {} return null; }
+function sysinfoMem() { const cg = sysinfoMemCgroup(); if (cg) return cg; try { const t = os.totalmem(), f = os.freemem(); if (t > 0 && f >= 0) return { total: t, free: f, used: t - f }; } catch {} return null; }
+function sysinfoLoad() { try { const l = os.loadavg(); if (Array.isArray(l) && l.length >= 3) return [Number(l[0].toFixed(2)), Number(l[1].toFixed(2)), Number(l[2].toFixed(2))]; } catch {} return null; }
+function sysinfoCpuCount() { try { const c = os.cpus(); if (Array.isArray(c) && c.length > 0) return c.length; } catch {} return null; }
+function sysinfoUptime() { try { const u = os.uptime(); if (u > 0) return Math.floor(u); } catch {} return null; }
+function collectSysinfo() { const info = {}; const load = sysinfoLoad(); if (load) info.load = load; const nc = sysinfoCpuCount(); if (nc && nc > 0) info.cpu_count = nc; const mem = sysinfoMem(); if (mem) info.mem = mem; const disk = sysinfoDisk(); if (disk) info.disk = disk; const up = sysinfoUptime(); if (up != null) info.uptime = up; info.time = new Date().toISOString(); info.ts = Math.floor(Date.now() / 1000); return info; }
+
+/* ---------------- 基础命令 ---------------- */
+function cmdPing() {
+    return {
+        version: MGR_VERSION, runtime: 'node', node: process.version,
+        admin: path.basename(ADMIN_DIR), root: path.basename(ROOT_DIR), ts: Math.floor(Date.now() / 1000),
+        features: ['sysinfo','zip','zip_multi','copy','move','delete_multi','self_backup','self_update','restore_backup','cleanup_backup','self_delete','self_delete_dir','tmp_info','tmp_cleanup','audit_list','audit_read','sys_tmp_scan','sys_tmp_cleanup'],
+        sysinfo: collectSysinfo()
+    };
+}
+function cmdList(args) {
+    const abs = safePath(args.path || '');
+    if (!fs.statSync(abs).isDirectory()) throw new Error('E_NOTDIR');
+    const items = [];
+    for (const name of fs.readdirSync(abs)) {
+        const full = path.join(abs, name);
+        let st; try { st = fs.lstatSync(full); } catch { continue; }
+        const isDir = st.isDirectory() && !st.isSymbolicLink();
+        items.push({ name, path: relPath(full), type: isDir ? 'dir' : 'file', size: isDir ? 0 : st.size, mtime: Math.floor(st.mtimeMs / 1000), protected: isProtected(full) });
+    }
+    items.sort((a, b) => { if (a.type !== b.type) return a.type === 'dir' ? -1 : 1; return a.name.localeCompare(b.name); });
+    return { path: relPath(abs), items };
+}
+function cmdStat(args) {
+    const abs = safePath(args.path || '');
+    if (!fs.existsSync(abs) && !isSymlink(abs)) throw new Error('E_NOENT');
+    const st = fs.lstatSync(abs);
+    const isDir = st.isDirectory() && !st.isSymbolicLink();
+    return { path: relPath(abs), type: isDir ? 'dir' : 'file', size: isDir ? 0 : st.size, mtime: Math.floor(st.mtimeMs / 1000), protected: isProtected(abs) };
+}
+function cmdRead(args) {
+    const abs = safePath(args.path || '');
+    const { fd, size } = safeOpenRead(abs, MAX_READ_SIZE);
+    try {
+        const buf = Buffer.alloc(size);
+        let read = 0;
+        while (read < size) {
+            const n = fs.readSync(fd, buf, read, size - read, read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return { path: relPath(abs), size: read, data_b64: buf.slice(0, read).toString('base64') };
+    } finally { try { fs.closeSync(fd); } catch {} }
+}
+function cmdReadChunk(args) {
+    const abs = safePath(args.path || '');
+    const offset = Math.max(0, parseInt(args.offset, 10) || 0);
+    let len = parseInt(args.len, 10) || 2 * 1024 * 1024;
+    if (len <= 0) len = 2 * 1024 * 1024;
+    if (len > 4 * 1024 * 1024) len = 4 * 1024 * 1024;
+    const { fd, size } = safeOpenRead(abs, 0);
+    try {
+        if (offset >= size) return { path: relPath(abs), size, offset, len: 0, data_b64: '' };
+        const actualLen = Math.min(len, size - offset);
+        const buf = Buffer.alloc(actualLen);
+        let read = 0;
+        while (read < actualLen) {
+            const n = fs.readSync(fd, buf, read, actualLen - read, offset + read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return { path: relPath(abs), size, offset, len: read, data_b64: buf.slice(0, read).toString('base64') };
+    } finally { try { fs.closeSync(fd); } catch {} }
+}
+function cmdWrite(args) {
+    const abs = safePath(args.path || ''); const mode = args.mode || 'overwrite';
+    if (mode !== 'overwrite' && mode !== 'append') throw new Error('E_ARG');
+    if (isProtected(abs)) throw new Error('E_PROTECTED');
+    if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) throw new Error('E_ISDIR');
+    const data = Buffer.from(args.data_b64 || '', 'base64');
+    if (mode === 'append') {
+        const fd = safeOpenAppend(abs);
+        try {
+            let written = 0;
+            while (written < data.length) { const n = fs.writeSync(fd, data, written, data.length - written, null); if (n <= 0) throw new Error('E_IO'); written += n; }
+            const st = fs.fstatSync(fd);
+            return { path: relPath(abs), size: st.size, appended: data.length };
+        } finally { try { fs.closeSync(fd); } catch {} }
+    }
+    const dir = path.dirname(abs);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    const tmp = path.join(dir, '.msync-' + crypto.randomBytes(6).toString('hex'));
+    fs.writeFileSync(tmp, data, { mode: 0o644 });
+    fs.renameSync(tmp, abs);
+    return { path: relPath(abs), size: data.length };
+}
+function cmdMkdir(args) {
+    const abs = safePath(args.path || '');
+    if (isProtected(abs)) throw new Error('E_PROTECTED');
+    if (fs.existsSync(abs) && fs.statSync(abs).isDirectory() && !isSymlink(abs)) return { path: relPath(abs), existed: true };
+    fs.mkdirSync(abs, { recursive: true, mode: 0o755 });
+    return { path: relPath(abs), created: true };
+}
+function cmdDelete(args) {
+    const abs = safePath(args.path || '');
+    if (isProtected(abs)) throw new Error('E_PROTECTED');
+    if (abs === ROOT_DIR) throw new Error('E_PATH');
+    if (!fs.existsSync(abs) && !isSymlink(abs)) throw new Error('E_NOENT');
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink()) { fs.unlinkSync(abs); }
+    else if (st.isDirectory()) { if (!args.recursive) throw new Error('E_ISDIR'); safeRrmdir(abs, ROOT_DIR); }
+    else fs.unlinkSync(abs);
+    return { path: relPath(abs), deleted: true };
+}
+function cmdDeleteMulti(args) {
+    const items = Array.isArray(args.items) ? args.items : [];
+    if (items.length > DELETE_MULTI_MAX_PATHS) throw new Error('E_TOO_MANY');
+    const deleted = []; const failed = [];
+    for (const it of items) {
+        const p = String((it && it.path) || '');
+        const recursive = !!(it && it.recursive);
+        try {
+            const abs = safePath(p);
+            if (isProtected(abs)) throw new Error('E_PROTECTED');
+            if (abs === ROOT_DIR) throw new Error('E_PATH');
+            if (!fs.existsSync(abs) && !isSymlink(abs)) throw new Error('E_NOENT');
+            const st = fs.lstatSync(abs);
+            if (st.isSymbolicLink()) { fs.unlinkSync(abs); }
+            else if (st.isDirectory()) { if (!recursive) throw new Error('E_ISDIR'); safeRrmdir(abs, ROOT_DIR); }
+            else fs.unlinkSync(abs);
+            deleted.push(relPath(abs));
+        } catch (e) { failed.push({ path: p, err: e.message }); }
+    }
+    return { deleted, failed, total: items.length };
+}
+function cmdRename(args) {
+    const from = safePath(args.from || ''); const to = safePath(args.to || '');
+    if (isProtected(from) || isProtected(to)) throw new Error('E_PROTECTED');
+    if (!fs.existsSync(from) && !isSymlink(from)) throw new Error('E_NOENT');
+    if (fs.existsSync(to) || isSymlink(to)) throw new Error('E_EXISTS');
+    if (isSymlink(from)) throw new Error('E_PROTECTED');
+    const parent = path.dirname(to); if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true, mode: 0o755 });
+    fs.renameSync(from, to);
+    return { from: relPath(from), to: relPath(to) };
+}
+function cmdTree(args) {
+    const abs = safePath(args.path || '');
+    if (!fs.statSync(abs).isDirectory()) throw new Error('E_NOTDIR');
+    const files = []; const stack = [abs]; let guard = 0;
+    let hashBytes = 0, hashCount = 0, partial = false;
+    while (stack.length && guard++ < 200000) {
+        const d = stack.pop();
+        if (isProtected(d)) continue;
+        let entries; try { entries = fs.readdirSync(d); } catch { continue; }
+        for (const name of entries) {
+            const full = path.join(d, name);
+            let st; try { st = fs.lstatSync(full); } catch { continue; }
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) { if (!isProtected(full)) stack.push(full); }
+            else if (st.isFile()) {
+                if (isProtected(full)) continue;
+                let sha = null;
+                if (!partial) {
+                    if (hashCount + 1 > TREE_HASH_MAX_FILES || hashBytes + st.size > TREE_HASH_MAX_BYTES) { partial = true; }
+                    else {
+                        try {
+                            const realP = fs.realpathSync(full);
+                            if (pathInside(realP.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/'))) {
+                                const h = crypto.createHash('sha256');
+                                const fdr = fs.openSync(realP, fs.constants.O_RDONLY | O_NOFOLLOW);
+                                try {
+                                    const fst = fs.fstatSync(fdr);
+                                    if (fst.dev === st.dev && fst.ino === st.ino) {
+                                        const buf = Buffer.alloc(65536);
+                                        let pos = 0;
+                                        while (true) { const n = fs.readSync(fdr, buf, 0, buf.length, pos); if (n <= 0) break; h.update(buf.subarray(0, n)); pos += n; }
+                                        sha = h.digest('hex'); hashBytes += st.size; hashCount++;
+                                    } else partial = true;
+                                } finally { try { fs.closeSync(fdr); } catch {} }
+                            } else partial = true;
+                        } catch { partial = true; }
+                    }
+                }
+                files.push({ path: relPath(full), size: st.size, sha256: sha, protected: false });
+            }
+        }
+    }
+    return { files, partial, hashed_files: hashCount, hashed_bytes: hashBytes };
+}
+
+/* ---------------- 复制 / 移动 ---------------- */
+function copyDirRecursive(src, dst) {
+    if (isProtected(src)) throw new Error('E_PROTECTED');
+    const real = fs.realpathSync(src);
+    if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/'))) throw new Error('E_PATH');
+    if (!fs.existsSync(dst)) fs.mkdirSync(dst, { recursive: true, mode: 0o755 });
+    for (const name of fs.readdirSync(real)) {
+        const s = path.join(real, name); const d = path.join(dst, name);
+        if (isProtected(s)) continue;
+        const st = fs.lstatSync(s);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) copyDirRecursive(s, d);
+        else if (st.isFile()) fs.copyFileSync(s, d);
+    }
+}
+function cmdCopy(args) {
+    const from = safePath(args.from || ''); const to = safePath(args.to || '');
+    if (isProtected(from) || isProtected(to)) throw new Error('E_PROTECTED');
+    if (from === ROOT_DIR) throw new Error('E_PATH');
+    if (!fs.existsSync(from) && !isSymlink(from)) throw new Error('E_NOENT');
+    if (fs.existsSync(to) || isSymlink(to)) throw new Error('E_EXISTS');
+    const st = fs.lstatSync(from);
+    if (st.isSymbolicLink()) throw new Error('E_PROTECTED');
+    if (st.isDirectory()) {
+        if ((to + '/').startsWith(from + '/')) throw new Error('E_PATH');
+        copyDirRecursive(from, to);
+    } else {
+        const dir = path.dirname(to); if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+        fs.copyFileSync(from, to);
+    }
+    return { from: relPath(from), to: relPath(to) };
+}
+function cmdMove(args) {
+    const from = safePath(args.from || ''); const to = safePath(args.to || '');
+    if (isProtected(from) || isProtected(to)) throw new Error('E_PROTECTED');
+    if (from === ROOT_DIR) throw new Error('E_PATH');
+    if (!fs.existsSync(from) && !isSymlink(from)) throw new Error('E_NOENT');
+    if (fs.existsSync(to) || isSymlink(to)) throw new Error('E_EXISTS');
+    const st = fs.lstatSync(from);
+    if (st.isSymbolicLink()) throw new Error('E_PROTECTED');
+    if (st.isDirectory() && (to + '/').startsWith(from + '/')) throw new Error('E_PATH');
+    const dir = path.dirname(to); if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    try { fs.renameSync(from, to); return { from: relPath(from), to: relPath(to) }; }
+    catch (e) {
+        if (st.isDirectory()) { copyDirRecursive(from, to); safeRrmdir(from, ROOT_DIR); }
+        else { fs.copyFileSync(from, to); fs.unlinkSync(from); }
+        return { from: relPath(from), to: relPath(to) };
+    }
+}
+
+/* ---------------- Zip ---------------- */
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(buf) { let crc = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) crc = CRC_TABLE[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8); return (crc ^ 0xFFFFFFFF) >>> 0; }
+const DOS_TIME = 0; const DOS_DATE = ((2020 - 1980) << 9) | (1 << 5) | 1;
+function cleanupStaleZips() {
+    try { const files = fs.readdirSync(MSYNC_TEMP_DIR); const now = Date.now(); for (const f of files) { if (!f.startsWith('zip_')) continue; const p = path.join(MSYNC_TEMP_DIR, f); try { const st = fs.statSync(p); if (now - st.mtimeMs > 3600 * 1000) fs.unlinkSync(p); } catch {} } } catch {}
+}
+function writeLocalFileHeader(fd, fnameBuf, crc, size) {
+    const local = Buffer.alloc(30 + fnameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6); local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(DOS_TIME, 10); local.writeUInt16LE(DOS_DATE, 12);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(size, 18); local.writeUInt32LE(size, 22);
+    local.writeUInt16LE(fnameBuf.length, 26); local.writeUInt16LE(0, 28);
+    fnameBuf.copy(local, 30);
+    fs.writeSync(fd, local);
+    return local.length;
+}
+function writeCentralDirRecord(fd, fnameBuf, crc, size, offset) {
+    const rec = Buffer.alloc(46 + fnameBuf.length);
+    rec.writeUInt32LE(0x02014b50, 0); rec.writeUInt16LE(20, 4); rec.writeUInt16LE(20, 6); rec.writeUInt16LE(0x0800, 8);
+    rec.writeUInt16LE(0, 10); rec.writeUInt16LE(DOS_TIME, 12); rec.writeUInt16LE(DOS_DATE, 14);
+    rec.writeUInt32LE(crc, 16); rec.writeUInt32LE(size, 20); rec.writeUInt32LE(size, 24);
+    rec.writeUInt16LE(fnameBuf.length, 28); rec.writeUInt16LE(0, 30); rec.writeUInt16LE(0, 32); rec.writeUInt16LE(0, 34); rec.writeUInt16LE(0, 36);
+    rec.writeUInt32LE(0, 38); rec.writeUInt32LE(offset, 42);
+    fnameBuf.copy(rec, 46);
+    fs.writeSync(fd, rec);
+    return rec.length;
+}
+function writeEOCD(fd, count, cdSize, cdStart) {
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(0, 4); eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(count, 8); eocd.writeUInt16LE(count, 10);
+    eocd.writeUInt32LE(cdSize, 12); eocd.writeUInt32LE(cdStart, 16); eocd.writeUInt16LE(0, 20);
+    fs.writeSync(fd, eocd);
+}
+function addFileToZip(fd, srcPath, zipRelPath, state) {
+    const data = fs.readFileSync(srcPath);
+    const crc = crc32(data); const size = data.length;
+    const fnameBuf = Buffer.from(zipRelPath, 'utf8');
+    const localLen = writeLocalFileHeader(fd, fnameBuf, crc, size);
+    fs.writeSync(fd, data);
+    state.cd.push({ fnameBuf, crc, size, offset: state.offset });
+    state.offset += localLen + size;
+}
+function cmdZip(args) {
+    const abs = safePath(args.path || '');
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error('E_NOTDIR');
+    if (isProtected(abs)) throw new Error('E_PROTECTED');
+    if (abs === ROOT_DIR) throw new Error('E_PATH');
+    if (!ensureMsyncTempDir()) throw new Error('E_TEMP');
+    cleanupStaleZips();
+    const handle = crypto.randomBytes(16).toString('hex');
+    const tmpPath = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.tmp');
+    const finalPath = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip');
+    const MAX_TOTAL = 500 * 1024 * 1024, MAX_SINGLE = 100 * 1024 * 1024, MAX_FILES = 50000;
+    const baseName = path.basename(abs) || 'folder';
+    let totalSize = 0, fileCount = 0;
+    const entries = [];
+    (function walk(dir, relBase) {
+        let names; try { names = fs.readdirSync(dir); } catch { return; }
+        for (const name of names) {
+            const full = path.join(dir, name);
+            if (isProtected(full)) continue;
+            let st; try { st = fs.lstatSync(full); } catch { continue; }
+            if (st.isSymbolicLink()) continue;
+            const rel = relBase ? relBase + '/' + name : name;
+            if (st.isDirectory()) { walk(full, rel); }
+            else if (st.isFile()) {
+                if (++fileCount > MAX_FILES) throw new Error('E_TOO_MANY');
+                if (st.size > MAX_SINGLE) continue;
+                totalSize += st.size; if (totalSize > MAX_TOTAL) throw new Error('E_TOOBIG');
+                entries.push({ abs: full, rel, size: st.size });
+            }
+        }
+    })(abs, '');
+    const cd = []; let offset = 0; let fd = null;
+    try {
+        fd = fs.openSync(tmpPath, 'w', 0o600);
+        for (const ent of entries) {
+            const data = fs.readFileSync(ent.abs);
+            const crc = crc32(data); const size = data.length;
+            const fnameBuf = Buffer.from(baseName + '/' + ent.rel, 'utf8');
+            const localLen = writeLocalFileHeader(fd, fnameBuf, crc, size);
+            fs.writeSync(fd, data);
+            cd.push({ fnameBuf, crc, size, offset });
+            offset += localLen + size;
+        }
+        const cdStart = offset;
+        for (const r of cd) offset += writeCentralDirRecord(fd, r.fnameBuf, r.crc, r.size, r.offset);
+        const cdSize = offset - cdStart;
+        writeEOCD(fd, cd.length, cdSize, cdStart);
+        fs.closeSync(fd); fd = null;
+        fs.renameSync(tmpPath, finalPath);
+        return { handle, name: baseName + '.zip', size: fs.statSync(finalPath).size };
+    } catch (e) {
+        if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw e;
+    }
+}
+function cmdZipMulti(args) {
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    if (paths.length === 0) throw new Error('E_ARG');
+    if (paths.length > ZIP_MULTI_MAX_PATHS) throw new Error('E_TOO_MANY');
+    if (!ensureMsyncTempDir()) throw new Error('E_TEMP');
+    cleanupStaleZips();
+    const handle = crypto.randomBytes(16).toString('hex');
+    const tmpPath = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.tmp');
+    const finalPath = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip');
+    const MAX_TOTAL = 500 * 1024 * 1024, MAX_SINGLE = 100 * 1024 * 1024, MAX_FILES = 50000;
+    const rootPrefix = ROOT_DIR.replace(/\\/g, '/').replace(/\/+$/, '');
+    let totalSize = 0, fileCount = 0;
+    const skipped = [];
+    const cd = []; let offset = 0; let fd = null;
+    try {
+        fd = fs.openSync(tmpPath, 'w', 0o600);
+        for (const p of paths) {
+            const rel = String(p || '');
+            let abs, real;
+            try {
+                abs = safePath(rel);
+                if (isProtected(abs)) { skipped.push({ path: rel, reason: 'protected' }); continue; }
+                if (!fs.existsSync(abs) && !isSymlink(abs)) { skipped.push({ path: rel, reason: 'noent' }); continue; }
+                const lst = fs.lstatSync(abs);
+                if (lst.isSymbolicLink()) { skipped.push({ path: rel, reason: 'symlink' }); continue; }
+                real = fs.realpathSync(abs);
+                if (!pathInside(real.replace(/\\/g, '/'), ROOT_DIR.replace(/\\/g, '/'))) { skipped.push({ path: rel, reason: 'path' }); continue; }
+            } catch (e) { skipped.push({ path: rel, reason: e.message }); continue; }
+            const inZipPath = real.replace(/\\/g, '/').substring(rootPrefix.length).replace(/^\/+/, '');
+            if (!inZipPath) continue;
+            if (lst_isDir(real)) {
+                const baseName = path.basename(real);
+                const stack = [{ d: real, rel: inZipPath }];
+                let walkGuard = 0;
+                while (stack.length && walkGuard++ < 200000) {
+                    const cur = stack.pop();
+                    let names; try { names = fs.readdirSync(cur.d); } catch { continue; }
+                    for (const name of names) {
+                        const full = path.join(cur.d, name);
+                        if (isProtected(full)) continue;
+                        let st; try { st = fs.lstatSync(full); } catch { continue; }
+                        if (st.isSymbolicLink()) continue;
+                        if (st.isDirectory()) { stack.push({ d: full, rel: cur.rel + '/' + name }); continue; }
+                        if (!st.isFile()) continue;
+                        if (++fileCount > MAX_FILES) throw new Error('E_TOO_MANY');
+                        if (st.size > MAX_SINGLE) continue;
+                        totalSize += st.size; if (totalSize > MAX_TOTAL) throw new Error('E_TOOBIG');
+                        const data = fs.readFileSync(full);
+                        const crc = crc32(data); const size = data.length;
+                        const fnameBuf = Buffer.from(cur.rel + '/' + name, 'utf8');
+                        const localLen = writeLocalFileHeader(fd, fnameBuf, crc, size);
+                        fs.writeSync(fd, data);
+                        cd.push({ fnameBuf, crc, size, offset });
+                        offset += localLen + size;
+                    }
+                }
+            } else if (lst_isFile(real)) {
+                const st = fs.statSync(real);
+                if (st.size > MAX_SINGLE) { skipped.push({ path: rel, reason: 'toobig' }); continue; }
+                totalSize += st.size; if (totalSize > MAX_TOTAL) throw new Error('E_TOOBIG');
+                const data = fs.readFileSync(real);
+                const crc = crc32(data); const size = data.length;
+                const fnameBuf = Buffer.from(inZipPath, 'utf8');
+                const localLen = writeLocalFileHeader(fd, fnameBuf, crc, size);
+                fs.writeSync(fd, data);
+                cd.push({ fnameBuf, crc, size, offset });
+                offset += localLen + size;
+                fileCount++;
+            }
+        }
+        const cdStart = offset;
+        for (const r of cd) offset += writeCentralDirRecord(fd, r.fnameBuf, r.crc, r.size, r.offset);
+        writeEOCD(fd, cd.length, offset - cdStart, cdStart);
+        fs.closeSync(fd); fd = null;
+        fs.renameSync(tmpPath, finalPath);
+        const nm = 'files_' + new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14) + '.zip';
+        return { handle, name: nm, size: fs.statSync(finalPath).size, skipped, count: fileCount };
+    } catch (e) {
+        if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw e;
+    }
+}
+function lst_isDir(p) { try { const s = fs.lstatSync(p); return s.isDirectory() && !s.isSymbolicLink(); } catch { return false; } }
+function lst_isFile(p) { try { const s = fs.lstatSync(p); return s.isFile(); } catch { return false; } }
+function cmdZipRead(args) {
+    const handle = String(args.handle || '');
+    if (!/^[a-f0-9]{32}$/.test(handle)) throw new Error('E_ARG');
+    const offset = Math.max(0, parseInt(args.offset, 10) || 0);
+    let len = parseInt(args.len, 10) || 2 * 1024 * 1024;
+    if (len <= 0) len = 2 * 1024 * 1024; if (len > 4 * 1024 * 1024) len = 4 * 1024 * 1024;
+    const p = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip');
+    if (!fs.existsSync(p)) throw new Error('E_NOENT');
+    const { fd, size } = safeOpenRead(p, 0);
+    try {
+        if (offset >= size) return { offset, len: 0, size, data_b64: '' };
+        const actualLen = Math.min(len, size - offset);
+        const buf = Buffer.alloc(actualLen);
+        let read = 0;
+        while (read < actualLen) {
+            const n = fs.readSync(fd, buf, read, actualLen - read, offset + read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return { offset, len: read, size, data_b64: buf.slice(0, read).toString('base64') };
+    } finally { try { fs.closeSync(fd); } catch {} }
+}
+function cmdZipDelete(args) {
+    const handle = String(args.handle || '');
+    if (!/^[a-f0-9]{32}$/.test(handle)) throw new Error('E_ARG');
+    const p = path.join(MSYNC_TEMP_DIR, 'zip_' + handle + '.zip');
+    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+    return { ok: true };
+}
+
+/* ---------------- 临时目录（.msync_temp） ---------------- */
+function cmdTmpInfo() {
+    try {
+        if (!fs.existsSync(MSYNC_TEMP_DIR)) return { dir: MSYNC_TEMP_DIR, files: 0, size: 0, exists: false, state_dir: STATE_DIR, state_exists: fs.existsSync(STATE_DIR) };
+        let files = 0, total = 0;
+        for (const f of fs.readdirSync(MSYNC_TEMP_DIR)) {
+            const p = path.join(MSYNC_TEMP_DIR, f);
+            try { const st = fs.lstatSync(p); if (st.isFile() && !st.isSymbolicLink()) { files++; total += st.size; } } catch {}
+        }
+        return { dir: MSYNC_TEMP_DIR, files, size: total, exists: true, state_dir: STATE_DIR, state_exists: fs.existsSync(STATE_DIR), state_size: stateDirSizeTmpOnly() };
+    } catch (e) { return { dir: MSYNC_TEMP_DIR, files: 0, size: 0, exists: false, state_dir: STATE_DIR, state_exists: false }; }
+}
+function cmdTmpCleanup(args) {
+    const removeDir = !!(args && args.remove_dir);
+    try {
+        if (!fs.existsSync(MSYNC_TEMP_DIR)) return { ok: true, deleted: 0, freed: 0, existed: false, dir: 'msync_temp' };
+        const r = cleanupMsyncTempAll(removeDir);
+        return { ok: true, deleted: r.deleted, freed: r.freed, existed: true, dir: 'msync_temp' };
+    } catch (e) { throw new Error('E_IO'); }
+}
+
+/* ---------------- 系统临时目录清理 ---------------- */
+function sysTmpDirs() { return ['/tmp', '/var/tmp']; }
+const SYS_TMP_SKIP_PREFIXES = [
+    'systemd-private-', 'snap-private-tmp', 'snap-private-',
+    '.X11-unix', '.XIM-unix', '.ICE-unix', '.font-unix', '.Test-unix',
+    '.org.chromium.', '.com.google.Chrome', '.waxwing-', '.esd-',
+    'ssh-XXXXXX', 'ssh-', '.X0-lock',
+];
+function sysTmpShouldSkip(name, full) {
+    for (const p of SYS_TMP_SKIP_PREFIXES) { if (name.startsWith(p)) return true; }
+    try {
+        const adminReal = fs.realpathSync(ADMIN_DIR);
+        let real = null;
+        try { real = fs.realpathSync(full); } catch { real = null; }
+        if (real && (real === adminReal || (real + '/').startsWith(adminReal + '/'))) return true;
+    } catch {}
+    return false;
+}
+function sysTmpSizeFast(dir, maxEntries) {
+    let total = 0, count = 0;
+    let realRoot;
+    try { realRoot = fs.realpathSync(dir); } catch { return 0; }
+    const stack = [realRoot];
+    while (stack.length && count < maxEntries) {
+        const d = stack.pop();
+        let entries; try { entries = fs.readdirSync(d); } catch { continue; }
+        for (const name of entries) {
+            if (++count > maxEntries) return total;
+            const full = path.join(d, name);
+            let st; try { st = fs.lstatSync(full); } catch { continue; }
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) {
+                let rr; try { rr = fs.realpathSync(full); } catch { continue; }
+                if (pathInside(rr.replace(/\\/g, '/'), realRoot.replace(/\\/g, '/'))) stack.push(rr);
+            } else total += st.size;
+        }
+    }
+    return total;
+}
+function sysTmpRmdirForce(dir, rootBound) {
+    let realDir;
+    try { realDir = fs.realpathSync(dir); } catch { return false; }
+    if (!pathInside(realDir.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/'))) return false;
+    let entries;
+    try { entries = fs.readdirSync(realDir); } catch { return false; }
+    for (const name of entries) {
+        const full = path.join(realDir, name);
+        let st; try { st = fs.lstatSync(full); } catch { continue; }
+        if (st.isSymbolicLink()) { try { fs.unlinkSync(full); } catch {} continue; }
+        if (st.isDirectory()) {
+            let rr; try { rr = fs.realpathSync(full); } catch { continue; }
+            if (!pathInside(rr.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/'))) continue;
+            sysTmpRmdirForce(rr, rootBound);
+        } else {
+            try { fs.unlinkSync(full); } catch {}
+        }
+    }
+    try { fs.rmdirSync(realDir); return true; } catch { return false; }
+}
+function cmdSysTmpScan() {
+    const dirs = sysTmpDirs();
+    const out = [];
+    let totalEntries = 0, totalBytes = 0;
+    let count = 0, truncated = false;
+    for (const dir of dirs) {
+        let st;
+        try { st = fs.lstatSync(dir); } catch { continue; }
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        let names; try { names = fs.readdirSync(dir); } catch { continue; }
+        let dcnt = 0, dbytes = 0;
+        for (const name of names) {
+            if (++count > SYSTMP_MAX_ENTRIES) { truncated = true; break; }
+            const full = path.join(dir, name);
+            let fst; try { fst = fs.lstatSync(full); } catch { continue; }
+            if (fst.isSymbolicLink()) continue;
+            if (sysTmpShouldSkip(name, full)) continue;
+            dcnt++;
+            if (fst.isDirectory()) dbytes += sysTmpSizeFast(full, 2000);
+            else dbytes += fst.size;
+        }
+        if (dcnt > 0) { out.push({ dir, entries: dcnt, bytes: dbytes }); totalEntries += dcnt; totalBytes += dbytes; }
+        if (truncated) break;
+    }
+    return { dirs: out, total_entries: totalEntries, total_bytes: totalBytes, truncated };
+}
+function cmdSysTmpCleanup() {
+    const dirs = sysTmpDirs();
+    const out = [];
+    let totalDeleted = 0, totalSkipped = 0, totalFreed = 0;
+    let count = 0, truncated = false;
+    const start = Date.now();
+    for (const dir of dirs) {
+        let st;
+        try { st = fs.lstatSync(dir); } catch { continue; }
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        try { fs.accessSync(dir, fs.constants.W_OK); } catch { continue; }
+        let realDir;
+        try { realDir = fs.realpathSync(dir); } catch { continue; }
+        let names; try { names = fs.readdirSync(realDir); } catch { continue; }
+        let dcnt = 0, dskip = 0, dfree = 0;
+        for (const name of names) {
+            if (++count > SYSTMP_MAX_ENTRIES) { truncated = true; break; }
+            if (Date.now() - start > SYSTMP_MAX_SECONDS * 1000) { truncated = true; break; }
+            const full = path.join(realDir, name);
+            let fst; try { fst = fs.lstatSync(full); } catch { dskip++; continue; }
+            if (fst.isSymbolicLink()) { dskip++; continue; }
+            if (sysTmpShouldSkip(name, full)) { dskip++; continue; }
+            let ok = false, sz = 0;
+            if (fst.isDirectory()) {
+                sz = sysTmpSizeFast(full, 5000);
+                ok = sysTmpRmdirForce(full, realDir);
+            } else {
+                sz = fst.size;
+                try { fs.unlinkSync(full); ok = true; } catch { ok = false; }
+            }
+            if (ok) { dcnt++; dfree += sz; } else { dskip++; }
+        }
+        if (dcnt > 0 || dskip > 0) { out.push({ dir, deleted: dcnt, skipped: dskip, freed: dfree }); totalDeleted += dcnt; totalSkipped += dskip; totalFreed += dfree; }
+        if (truncated) break;
+    }
+    return { dirs: out, total_deleted: totalDeleted, total_skipped: totalSkipped, total_freed: totalFreed, truncated };
+}
+
+/* ---------------- 审计 ---------------- */
+function cmdAuditList() {
+    if (!fs.existsSync(STATE_DIR)) return { files: [] };
+    const out = [];
+    try {
+        for (const f of fs.readdirSync(STATE_DIR)) {
+            const m = f.match(/^audit_(\d{8})\.log$/);
+            if (!m) continue;
+            try { const st = fs.statSync(path.join(STATE_DIR, f)); out.push({ date: m[1], size: st.size }); } catch {}
+        }
+    } catch {}
+    out.sort((a, b) => a.date.localeCompare(b.date));
+    return { files: out };
+}
+function cmdAuditRead(args) {
+    const date = String(args.date || '');
+    if (!/^\d{8}$/.test(date)) throw new Error('E_ARG');
+    const p = path.join(STATE_DIR, 'audit_' + date + '.log');
+    if (!fs.existsSync(p) || isSymlink(p)) throw new Error('E_NOENT');
+    const { fd, size } = safeOpenRead(p, 0);
+    try {
+        const offset = Math.max(0, parseInt(args.offset, 10) || 0);
+        let len = parseInt(args.len, 10) || AUDIT_READ_CHUNK;
+        if (len <= 0) len = AUDIT_READ_CHUNK; if (len > AUDIT_READ_CHUNK) len = AUDIT_READ_CHUNK;
+        if (offset >= size) return { date, size, offset, len: 0, data_b64: '' };
+        const actualLen = Math.min(len, size - offset);
+        const buf = Buffer.alloc(actualLen);
+        let read = 0;
+        while (read < actualLen) {
+            const n = fs.readSync(fd, buf, read, actualLen - read, offset + read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return { date, size, offset, len: read, data_b64: buf.slice(0, read).toString('base64') };
+    } finally { try { fs.closeSync(fd); } catch {} }
+}
+
+/* ---------------- 自更新 / 自备份 / 自删除 / 自重启 ---------------- */
+const IS_WINDOWS = process.platform === 'win32';
+
+function detectDaemon() {
+    const env = process.env || {};
+    if (env.PM2_HOME || env.pm_id !== undefined || env.NODE_APP_INSTANCE !== undefined) return 'pm2';
+    if (env.INVOCATION_ID || env.JOURNAL_STREAM) return 'systemd';
+    if (env.SUPERVISOR_ENABLED || env.SUPERVISOR_GROUP_NAME) return 'supervisor';
+    return null;
+}
+
+/* 用于管理目录内部的自删除：跳过 isProtected 检查，但保留 realpath 边界 */
+function selfRrmdir(dir, rootBound) {
+    const realDir = fs.realpathSync(dir);
+    if (!pathInside(realDir.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/'))) throw new Error('E_PATH');
+    for (const name of fs.readdirSync(realDir)) {
+        const full = path.join(realDir, name);
+        let st; try { st = fs.lstatSync(full); } catch { continue; }
+        if (st.isSymbolicLink()) { try { fs.unlinkSync(full); } catch {} continue; }
+        if (st.isDirectory()) {
+            let rr; try { rr = fs.realpathSync(full); } catch { continue; }
+            if (!pathInside(rr.replace(/\\/g, '/'), rootBound.replace(/\\/g, '/'))) continue;
+            selfRrmdir(rr, rootBound);
+        } else {
+            try { fs.unlinkSync(full); } catch {}
+        }
+    }
+    fs.rmdirSync(realDir);
+}
+
+function atomicReplaceSelf(content) {
+    const selfPath = fs.realpathSync(__filename);
+    const dir = path.dirname(selfPath);
+    const tmp = path.join(dir, '.mgr_selfupdate_' + crypto.randomBytes(8).toString('hex') + '.tmp');
+    fs.writeFileSync(tmp, content, { mode: 0o644 });
+    fs.renameSync(tmp, selfPath);
+}
+
+function validateNodeSyntax(content) {
+    try { new vm.Script(content, { filename: 'manager_update.js' }); } catch (e) { throw new Error('E_SYNTAX'); }
+}
+
+function backupCandidates() {
+    const c = [];
+    try { const s = fs.realpathSync(STATE_DIR); if (s) c.push(s); } catch {}
+    try { const t = fs.realpathSync(MSYNC_TEMP_DIR); if (t) c.push(t); } catch {}
+    try { const a = fs.realpathSync(ADMIN_DIR); if (a) c.push(a); } catch {}
+    return c;
+}
+
+function cmdSelfBackup() {
+    if (!ensureStateDir()) throw new Error('E_STATE');
+    const ts = Math.floor(Date.now() / 1000);
+    const name = 'manager_backup_' + ts + '.js';
+    const target = path.join(STATE_DIR, name);
+    const selfPath = fs.realpathSync(__filename);
+    for (const bd of backupCandidates()) {
+        let existing = [];
+        try { existing = fs.readdirSync(bd).filter(x => /^manager_backup_\d+\.js$/.test(x)).map(x => path.join(bd, x)); } catch {}
+        if (existing.length >= 10) {
+            existing.sort();
+            for (const f of existing.slice(0, existing.length - 9)) { try { fs.unlinkSync(f); } catch {} }
+        }
+    }
+    fs.copyFileSync(selfPath, target);
+    try { fs.chmodSync(target, 0o600); } catch {}
+    return { ok: true, name, size: fs.statSync(target).size, ts };
+}
+
+function cmdSelfUpdate(args) {
+    if (IS_WINDOWS) throw new Error('E_UNSUPPORTED');
+    const contentB64 = String(args.content_b64 || '');
+    const sha256 = String(args.sha256 || '').toLowerCase();
+    const content = Buffer.from(contentB64, 'base64');
+    if (content.length < 5000 || content.length > MAX_UPDATE_SIZE) throw new Error('E_SIZE');
+    if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error('E_ARG');
+    const actualSha = crypto.createHash('sha256').update(content).digest('hex');
+    if (actualSha !== sha256) throw new Error('E_INTEGRITY');
+    const text = content.toString('utf8');
+    if (text.indexOf('#!/usr/bin/env node') !== 0) throw new Error('E_HEADER');
+    const keyLine = "const MGR_KEY_B64 = '" + MGR_KEY_B64 + "'";
+    if (text.indexOf(keyLine) < 0) throw new Error('E_KEY_MISMATCH');
+    const m = text.match(/const MGR_VERSION = (\d+)/);
+    if (!m) throw new Error('E_VERSION');
+    const newVersion = parseInt(m[1], 10);
+    if (!isFinite(newVersion) || newVersion < 4 || newVersion < MGR_VERSION) throw new Error('E_VERSION_LOW');
+    for (const fp of ['function cmdSelfBackup(', 'function cmdSelfUpdate(', 'function cmdRestoreBackup(', 'function cmdCleanupBackup(', 'function cmdSelfDelete(']) {
+        if (text.indexOf(fp) < 0) throw new Error('E_FINGERPRINT');
+    }
+    validateNodeSyntax(text);
+    if (!ensureStateDir()) throw new Error('E_STATE');
+    const lock = path.join(STATE_DIR, 'selfupdate.lock');
+    let lockFd;
+    try { lockFd = fs.openSync(lock, 'w'); } catch { throw new Error('E_LOCK'); }
+    try {
+        const selfPath = fs.realpathSync(__filename);
+        const tmpBackup = path.join(STATE_DIR, 'self_update_prev_' + Math.floor(Date.now() / 1000) + '.js');
+        fs.copyFileSync(selfPath, tmpBackup);
+        try { fs.chmodSync(tmpBackup, 0o600); } catch {}
+        // 清理多余的 self_update_prev_*.js
+        for (const bd of [STATE_DIR, MSYNC_TEMP_DIR]) {
+            if (!fs.existsSync(bd)) continue;
+            let olds = [];
+            try { olds = fs.readdirSync(bd).filter(x => /^self_update_prev_\d+\.js$/.test(x)).map(x => path.join(bd, x)); } catch {}
+            if (olds.length > 5) {
+                olds.sort();
+                for (const f of olds.slice(0, olds.length - 5)) { try { fs.unlinkSync(f); } catch {} }
+            }
+        }
+        atomicReplaceSelf(text);
+        const daemon = detectDaemon();
+        // 延迟重启
+        setTimeout(() => scheduleRestart(daemon), 500);
+        return { ok: true, size: content.length, new_version: newVersion, tmp_backup: path.basename(tmpBackup), reload_mode: daemon || 'spawn' };
+    } finally {
+        try { fs.closeSync(lockFd); } catch {}
+        try { fs.unlinkSync(lock); } catch {}
+    }
+}
+
+function cmdRestoreBackup(args) {
+    if (IS_WINDOWS) throw new Error('E_UNSUPPORTED');
+    const name = String(args.name || '');
+    if (!/^manager_backup_\d{9,13}\.js$/.test(name)) throw new Error('E_ARG');
+    let found = null;
+    for (const bd of backupCandidates()) {
+        const p = path.join(bd, name);
+        let r; try { r = fs.realpathSync(p); } catch { continue; }
+        if (!pathInside(r.replace(/\\/g, '/'), bd.replace(/\\/g, '/'))) continue;
+        try { const st = fs.statSync(r); if (!st.isFile()) continue; } catch { continue; }
+        found = r; break;
+    }
+    if (!found) throw new Error('E_NOENT');
+    const content = fs.readFileSync(found);
+    if (content.length < 5000) throw new Error('E_READ');
+    validateNodeSyntax(content.toString('utf8'));
+    atomicReplaceSelf(content.toString('utf8'));
+    // 延迟重启
+    const daemon = detectDaemon();
+    setTimeout(() => scheduleRestart(daemon), 500);
+    return { ok: true, restored_from: name, reload_mode: daemon || 'spawn' };
+}
+
+function cmdCleanupBackup(args) {
+    const name = String(args.name || '');
+    if (!/^manager_backup_\d{9,13}\.js$/.test(name)) throw new Error('E_ARG');
+    let existed = false, deleted = false;
+    let selfReal = null; try { selfReal = fs.realpathSync(__filename); } catch {}
+    for (const bd of backupCandidates()) {
+        const p = path.join(bd, name);
+        let r; try { r = fs.realpathSync(p); } catch { continue; }
+        try { if (!fs.statSync(r).isFile()) continue; } catch { continue; }
+        existed = true;
+        if (selfReal && r === selfReal) continue;
+        if (!pathInside(r.replace(/\\/g, '/'), bd.replace(/\\/g, '/'))) continue;
+        try { fs.unlinkSync(r); deleted = true; } catch {}
+    }
+    return { ok: true, existed, deleted };
+}
+
+function cmdSelfDelete() {
+    if (IS_WINDOWS) throw new Error('E_UNSUPPORTED');
+    const selfPath = fs.realpathSync(__filename);
+    const adminPath = fs.realpathSync(ADMIN_DIR);
+    if (path.dirname(selfPath) !== adminPath) throw new Error('E_PATH');
+    const daemon = detectDaemon();
+    if (daemon) throw new Error('E_DAEMON_PRESENT');
+    setTimeout(() => {
+        try {
+            try { server.close(); } catch {}
+            if (typeof server.closeIdleConnections === 'function') { try { server.closeIdleConnections(); } catch {} }
+            try { fs.unlinkSync(selfPath); } catch {}
+        } catch {}
+        try { process.exit(0); } catch {}
+    }, 1500);
+    return { ok: true, deleted: true, note: '管理脚本将在响应完成后删除，进程将退出' };
+}
+
+function cmdSelfDeleteDir() {
+    if (IS_WINDOWS) throw new Error('E_UNSUPPORTED');
+    const selfPath = fs.realpathSync(__filename);
+    const adminPath = fs.realpathSync(ADMIN_DIR);
+    if (path.dirname(selfPath) !== adminPath) throw new Error('E_PATH');
+    const daemon = detectDaemon();
+    if (daemon) throw new Error('E_DAEMON_PRESENT');
+    setTimeout(() => {
+        try {
+            try { server.close(); } catch {}
+            if (typeof server.closeIdleConnections === 'function') { try { server.closeIdleConnections(); } catch {} }
+            try {
+                for (const name of fs.readdirSync(adminPath)) {
+                    const full = path.join(adminPath, name);
+                    try {
+                        const st = fs.lstatSync(full);
+                        if (st.isSymbolicLink()) { try { fs.unlinkSync(full); } catch {} continue; }
+                        if (st.isDirectory()) { try { selfRrmdir(full, adminPath); } catch {} }
+                        else { try { fs.unlinkSync(full); } catch {} }
+                    } catch {}
+                }
+                try { fs.unlinkSync(selfPath); } catch {}
+                try { fs.rmdirSync(adminPath); } catch {}
+            } catch {}
+        } catch {}
+        try { process.exit(0); } catch {}
+    }, 1500);
+    return { ok: true, deleted: true, note: '管理目录将在响应完成后递归删除，进程将退出' };
+}
+
+function scheduleRestart(daemon) {
+    try { server.close(); } catch {}
+    if (typeof server.closeIdleConnections === 'function') { try { server.closeIdleConnections(); } catch {} }
+    const finish = () => {
+        if (daemon) { try { process.exit(0); } catch {} return; }
+        try {
+            const child = child_process.spawn(process.execPath, [__filename], {
+                cwd: process.cwd(), env: process.env, detached: true, stdio: 'ignore'
+            });
+            child.unref();
+        } catch {}
+        try { process.exit(0); } catch {}
+    };
+    setTimeout(finish, 500);
+}
+
+/* ---------------- dispatch ---------------- */
+const AUDIT_CMDS = new Set(['write','delete','delete_multi','rename','mkdir','copy','move','zip','zip_multi','zip_delete','tmp_cleanup','sys_tmp_cleanup','self_backup','self_update','restore_backup','cleanup_backup','self_delete','self_delete_dir']);
+function dispatch(cmd, args) {
+    let ok = true, err = '';
+    try {
+        switch (cmd) {
+            case 'ping': return cmdPing();
+            case 'list': return cmdList(args);
+            case 'stat': return cmdStat(args);
+            case 'read': return cmdRead(args);
+            case 'read_chunk': return cmdReadChunk(args);
+            case 'write': return cmdWrite(args);
+            case 'mkdir': return cmdMkdir(args);
+            case 'delete': return cmdDelete(args);
+            case 'delete_multi': return cmdDeleteMulti(args);
+            case 'rename': return cmdRename(args);
+            case 'copy': return cmdCopy(args);
+            case 'move': return cmdMove(args);
+            case 'tree': return cmdTree(args);
+            case 'zip': return cmdZip(args);
+            case 'zip_multi': return cmdZipMulti(args);
+            case 'zip_read': return cmdZipRead(args);
+            case 'zip_delete': return cmdZipDelete(args);
+            case 'tmp_info': return cmdTmpInfo();
+            case 'tmp_cleanup': return cmdTmpCleanup(args);
+            case 'sys_tmp_scan': return cmdSysTmpScan();
+            case 'sys_tmp_cleanup': return cmdSysTmpCleanup();
+            case 'audit_list': return cmdAuditList();
+            case 'audit_read': return cmdAuditRead(args);
+            case 'self_backup': return cmdSelfBackup();
+            case 'self_update': return cmdSelfUpdate(args);
+            case 'restore_backup': return cmdRestoreBackup(args);
+            case 'cleanup_backup': return cmdCleanupBackup(args);
+            case 'self_delete': return cmdSelfDelete();
+            case 'self_delete_dir': return cmdSelfDeleteDir();
+            default: throw new Error('E_CMD');
+        }
+    } catch (e) { ok = false; err = e.message; throw e; }
+    finally {
+        if (AUDIT_CMDS.has(cmd)) {
+            const data = { cmd, ok: ok ? 1 : 0 };
+            if (err) data.err = err;
+            if (args) {
+                for (const k of ['path','from','to','name','handle']) if (args[k] != null) data[k] = args[k];
+                if (Array.isArray(args.paths)) data.count = args.paths.length;
+                if (Array.isArray(args.items)) data.count = args.items.length;
+            }
+            auditEvent('CMD', data);
+        }
+    }
+}
+
+/* ---------------- server ---------------- */
+const server = http.createServer((req, res) => {
+    const origin = req.headers.origin || '*';
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600'); res.setHeader('Vary', 'Origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+    if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+
+    const clen = parseInt(req.headers['content-length'] || '0', 10);
+    if (clen > MAX_BODY) { auditEvent('AUTH_FAIL', { reason: 'body_too_large', len: clen }); res.writeHead(413); res.end(); return; }
+    if (clen <= 0) { res.writeHead(400); res.end(); return; }
+
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > MAX_BODY) { try { req.destroy(); } catch {} } else chunks.push(c); });
+    req.on('end', () => {
+        if (size > MAX_BODY) { res.writeHead(413); res.end(); return; }
+        let env; try { env = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400); res.end(); return; }
+        if (!env || !env.n || !env.d || !env.m) { res.writeHead(400); res.end(); return; }
+        const n = Buffer.from(env.n, 'base64'); const d = Buffer.from(env.d, 'base64'); const m = Buffer.from(env.m, 'base64');
+        if (n.length !== 12) { res.writeHead(400); res.end(); return; }
+        const expect = crypto.createHmac('sha256', K_MAC).update(Buffer.concat([n, d])).digest();
+        if (expect.length !== m.length || !crypto.timingSafeEqual(expect, m)) { auditEvent('AUTH_FAIL', { reason: 'mac' }); res.writeHead(403); res.end(); return; }
+        const outer = aesDec(K_OUTER, n, d);
+        if (!outer || outer.length < 28) { auditEvent('AUTH_FAIL', { reason: 'outer' }); res.writeHead(403); res.end(); return; }
+        const inner = aesDec(K_INNER, outer.slice(0, 12), outer.slice(12));
+        if (!inner) { auditEvent('AUTH_FAIL', { reason: 'inner' }); res.writeHead(403); res.end(); return; }
+        let req2; try { req2 = JSON.parse(inner.toString('utf8')); } catch { res.writeHead(400); res.end(); return; }
+        if (!req2 || !req2.cmd || !req2.ts || !req2.rid) { res.writeHead(400); res.end(); return; }
+        const now = Math.floor(Date.now() / 1000); const reqTs = parseInt(req2.ts, 10) || 0;
+        if (reqTs < now - REQUEST_MAX_AGE || reqTs > now + FUTURE_TS_TOLERANCE) { auditEvent('TIME_FAIL', { cmd: req2.cmd, ts: reqTs, now }); return sendEncrypted(res, { e: 'E_TIME' }); }
+        if (!checkRid(String(req2.rid), reqTs)) { auditEvent('REPLAY', { cmd: req2.cmd, rid: String(req2.rid) }); return sendEncrypted(res, { e: 'E_REPLAY' }); }
+        const ip = req.socket.remoteAddress || '0.0.0.0';
+        if (!checkRate(ip)) { auditEvent('RATE_FAIL', { cmd: req2.cmd }); return sendEncrypted(res, { e: 'E_RATE' }); }
+        cleanupStateIfNeeded();
+        cleanupMsyncTempIfNeeded();
+        try {
+            const args = req2.args && typeof req2.args === 'object' ? req2.args : {};
+            const result = dispatch(String(req2.cmd), args);
+            sendEncrypted(res, { r: result });
+        } catch (e) {
+            const code = /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SERVER';
+            sendEncrypted(res, { e: code });
+        }
+    });
+    req.on('error', () => { try { res.writeHead(400); res.end(); } catch {} });
+});
+
+ensureStateDir();
+ensureMsyncTempDir();
+server.listen(PORT, HOST, () => { console.log(`[QL-Msync Node] v${MGR_VERSION} http://${HOST}:${PORT}`); });
