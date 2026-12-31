@@ -125,7 +125,12 @@ async function aesDecryptEx(input, pwd, outFmt) {
 const Prefs = {
     key: 'msync.prefs.v1',
     data: { noLeft: false, noRight: false, showHidden: false, lastServerId: null, sortBy: 'name', sortDir: 1, lastCwdByServer: {}, aesOpts: { algoId: 0, kdfId: 0, iter: 200000, fmt: 'b64' }, hmacAlgo: 'SHA-256' },
-    load() { try { const raw = localStorage.getItem(this.key); if (raw) Object.assign(this.data, JSON.parse(raw)); } catch {} if (!this.data.lastCwdByServer || typeof this.data.lastCwdByServer !== 'object') this.data.lastCwdByServer = {}; if (!this.data.aesOpts || typeof this.data.aesOpts !== 'object') this.data.aesOpts = { algoId: 0, kdfId: 0, iter: 200000, fmt: 'b64' }; if (!this.data.hmacAlgo) this.data.hmacAlgo = 'SHA-256'; },
+    load() {
+        try { const raw = localStorage.getItem(this.key); if (raw) Object.assign(this.data, JSON.parse(raw)); } catch {}
+        if (!this.data.lastCwdByServer || typeof this.data.lastCwdByServer !== 'object') this.data.lastCwdByServer = {};
+        if (!this.data.aesOpts || typeof this.data.aesOpts !== 'object') this.data.aesOpts = { algoId: 0, kdfId: 0, iter: 200000, fmt: 'b64' };
+        if (!this.data.hmacAlgo) this.data.hmacAlgo = 'SHA-256';
+    },
     save() { try { localStorage.setItem(this.key, JSON.stringify(this.data)); } catch {} },
 };
 Prefs.load();
@@ -137,22 +142,106 @@ const VAULT_ITER = 600000;
 const Vault = {
     data: null, key: null, salt: null, iter: VAULT_ITER, masterPwd: '',
     has() { return !!localStorage.getItem(VAULT_KEY); },
+
     async unlock(pwd) {
-        const raw = localStorage.getItem(VAULT_KEY); if (!raw) throw new Error('E_NOVAULT');
-        let env; try { env = JSON.parse(raw); } catch { throw new Error('E_FORMAT'); }
-        const salt = b64dec(env.salt); const key = await Crypto.pbkdf2(pwd, salt, env.iter);
-        try { const pt = await Crypto.dec(key, b64dec(env.iv), b64dec(env.ct)); this.data = JSON.parse(DEC.decode(pt)); if (!Array.isArray(this.data.servers)) this.data.servers = []; }
-        catch { throw new Error('E_PASSWORD'); }
-        this.key = key; this.salt = salt; this.iter = env.iter; this.masterPwd = pwd;
+        const raw = localStorage.getItem(VAULT_KEY);
+        if (!raw) throw new Error('E_NOVAULT');
+        let env;
+        try { env = JSON.parse(raw); } catch { throw new Error('E_FORMAT'); }
+        if (!env || !env.salt || !env.iv || !env.ct) throw new Error('E_FORMAT');
+
+        const salt = b64dec(env.salt);
+        const iter = (typeof env.iter === 'number' && env.iter > 0) ? env.iter : VAULT_ITER;
+        const key = await Crypto.pbkdf2(pwd, salt, iter);
+
+        // 只把真正的"解密失败"作为密码错误，其它异常单独归类
+        let pt;
+        try {
+            pt = await Crypto.dec(key, b64dec(env.iv), b64dec(env.ct));
+        } catch (e) {
+            console.warn('[Vault.unlock] AES-GCM 解密失败（密码错误或密文损坏）', e);
+            throw new Error('E_PASSWORD');
+        }
+        let data;
+        try {
+            data = JSON.parse(DEC.decode(pt));
+        } catch (e) {
+            console.warn('[Vault.unlock] JSON 解析失败（密文格式异常）', e);
+            throw new Error('E_PASSWORD');
+        }
+        if (!data || typeof data !== 'object') {
+            console.warn('[Vault.unlock] 解密结果不是对象', data);
+            throw new Error('E_PASSWORD');
+        }
+        if (!Array.isArray(data.servers)) data.servers = [];
+
+        this.data = data;
+        this.key = key;
+        this.salt = salt;
+        this.iter = iter;
+        this.masterPwd = pwd;
+        console.log('[Vault.unlock] OK iter=' + iter + ' servers=' + data.servers.length + ' dnsAccounts=' + data.dnsAccounts.length);
     },
-    async create(pwd) { const salt = crypto.getRandomValues(new Uint8Array(16)); const key = await Crypto.pbkdf2(pwd, salt, VAULT_ITER); this.data = { servers: [] }; this.key = key; this.salt = salt; this.iter = VAULT_ITER; this.masterPwd = pwd; await this._persist(); },
-    async _persist() { if (!this.key) throw new Error('E_LOCKED'); const pt = ENC.encode(JSON.stringify(this.data)); const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = await Crypto.enc(this.key, iv, pt); localStorage.setItem(VAULT_KEY, JSON.stringify({ v: 1, iter: this.iter, salt: b64enc(this.salt), iv: b64enc(iv), ct: b64enc(ct) })); },
+
+    async create(pwd) {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const key = await Crypto.pbkdf2(pwd, salt, VAULT_ITER);
+        this.data = { servers: [] };
+        this.key = key;
+        this.salt = salt;
+        this.iter = VAULT_ITER;
+        this.masterPwd = pwd;
+        await this._persist();
+
+        // 立即做一次"读回 + 解密"验证，失败直接抛错阻止用户进入界面
+        try {
+            const raw = localStorage.getItem(VAULT_KEY);
+            const env = JSON.parse(raw);
+            const vSalt = b64dec(env.salt);
+            const vKey = await Crypto.pbkdf2(pwd, vSalt, env.iter);
+            const vPt = await Crypto.dec(vKey, b64dec(env.iv), b64dec(env.ct));
+            const vData = JSON.parse(DEC.decode(vPt));
+            if (!vData || typeof vData !== 'object') throw new Error('解密结果非对象');
+            console.log('[Vault.create] 自校验通过');
+        } catch (e) {
+            console.error('[Vault.create] 自校验失败', e);
+            throw new Error('创建后验证失败（已中止，避免密码被写入不可解状态）：' + (e && e.message || e));
+        }
+    },
+
+    async _persist() {
+        if (!this.key) throw new Error('E_LOCKED');
+        const pt = ENC.encode(JSON.stringify(this.data));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = await Crypto.enc(this.key, iv, pt);
+        localStorage.setItem(VAULT_KEY, JSON.stringify({
+            v: 1, iter: this.iter,
+            salt: b64enc(this.salt),
+            iv: b64enc(iv),
+            ct: b64enc(ct),
+        }));
+    },
     persist() { return this._persist(); },
-    servers() { return this.data ? this.data.servers : []; },
+
+    servers() {
+        if (!this.data) return [];
+        if (!Array.isArray(this.data.servers)) this.data.servers = [];
+        return this.data.servers;
+    },
     find(id) { return this.servers().find(s => s.id === id); },
-    async add(s) { this.data.servers.push(s); await this.persist(); },
-    async remove(id) { this.data.servers = this.data.servers.filter(s => s.id !== id); await this.persist(); },
+    async add(s) {
+        if (!this.data) throw new Error('E_LOCKED');
+        if (!Array.isArray(this.data.servers)) this.data.servers = [];
+        this.data.servers.push(s);
+        await this.persist();
+    },
+    async remove(id) {
+        if (!this.data) throw new Error('E_LOCKED');
+        this.data.servers = this.servers().filter(s => s.id !== id);
+        await this.persist();
+    },
     lock() { this.data = null; this.key = null; this.salt = null; this.masterPwd = ''; },
+    clearAll() { localStorage.removeItem(VAULT_KEY); this.lock(); },
 };
 async function encryptKeyFile(payload, pwd) { const salt = crypto.getRandomValues(new Uint8Array(16)); const key = await Crypto.pbkdf2(pwd, salt, VAULT_ITER); const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = await Crypto.enc(key, iv, ENC.encode(JSON.stringify(payload))); return JSON.stringify({ v: 1, kdf: { algo: 'PBKDF2-SHA256', iter: VAULT_ITER, salt: b64enc(salt) }, iv: b64enc(iv), ct: b64enc(ct) }, null, 2); }
 async function decryptKeyFile(text, pwd) { const env = JSON.parse(text); if (!env || env.v !== 1 || !env.kdf || !env.iv || !env.ct) throw new Error('E_FORMAT'); const key = await Crypto.pbkdf2(pwd, b64dec(env.kdf.salt), env.kdf.iter); const pt = await Crypto.dec(key, b64dec(env.iv), b64dec(env.ct)); return JSON.parse(DEC.decode(pt)); }
@@ -386,16 +475,49 @@ function renderLockScreen() {
     }
     const card = h('div', { class: 'lock-card' });
     card.appendChild(h('h1', null, ['QL-Msync']));
-    card.appendChild(h('div', { class: 'sub' }, ['多服务器文件管理 · 本地加密']));
+    card.appendChild(h('div', { class: 'sub' }, ['云服务管理终端 · 本地加密']));
+
     if (Vault.has()) {
         card.appendChild(h('label', null, ['主密码']));
         const pwd = h('input', { type: 'password', autocomplete: 'current-password' });
         card.appendChild(pwd);
         const err = h('div', { class: 'err' }); card.appendChild(err);
-        const btn = h('button', { class: 'primary', style: 'width:100%;margin-top:14px', text: '解锁' });
-        const doUnlock = async () => { btn.disabled = true; err.textContent = ''; try { await Vault.unlock(pwd.value); renderMain(); } catch (e) { err.textContent = e.message === 'E_PASSWORD' ? '密码错误' : ('解锁失败：' + e.message); } finally { btn.disabled = false; } };
-        btn.onclick = doUnlock; pwd.onkeydown = e => { if (e.key === 'Enter') doUnlock(); };
-        card.appendChild(btn); setTimeout(() => pwd.focus(), 50);
+
+        const btn = h('button', { class: 'primary', style: 'width:100%;margin-top:14px;display:block', text: '解锁' });
+        const doUnlock = async () => {
+            btn.disabled = true; err.textContent = '';
+            try {
+                await Vault.unlock(pwd.value);
+                renderMain();
+            } catch (e) {
+                if (e.message === 'E_PASSWORD') err.textContent = '密码错误';
+                else if (e.message === 'E_FORMAT') err.textContent = '密文格式损坏（可点下方「忘记密码」清除本地数据）';
+                else if (e.message === 'E_NOVAULT') err.textContent = '未找到本地数据';
+                else err.textContent = '解锁失败：' + e.message;
+            } finally { btn.disabled = false; }
+        };
+        btn.onclick = doUnlock;
+        pwd.onkeydown = e => { if (e.key === 'Enter') doUnlock(); };
+        card.appendChild(btn);
+
+        // 忘记密码 / 重置
+        card.appendChild(h('button', {
+            style: 'width:100%;margin-top:8px;font-size:11px;color:var(--muted);border:1px dashed var(--border-strong);background:transparent;padding:5px;display:block',
+            text: '忘记密码？清除本地数据',
+            onclick: async () => {
+                const ok = await showModal({
+                    title: '清除本地数据', width: 480,
+                    body: `<div>将清除本机保存的：</div><ul style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.7"><li>主密码与加密保险库</li><li>所有服务器配置</li><li>所有 Cloudflare DNS 账户</li><li>界面偏好</li></ul><div class="hint" style="margin-top:8px">服务器上的文件、管理脚本、Cloudflare 上的 DNS 记录<b>不受影响</b>。此操作不可撤销。</div>`,
+                    actions: [{ label: '取消', value: null }, { label: '确认清除并重置', danger: true, value: true }],
+                });
+                if (!ok) return;
+                try { localStorage.removeItem('msync.vault.v1'); } catch {}
+                try { localStorage.removeItem('msync.prefs.v1'); } catch {}
+                location.reload();
+            },
+        }));
+
+        setTimeout(() => pwd.focus(), 50);
     } else {
         card.appendChild(h('div', { class: 'hint', style: 'margin-bottom:14px' }, ['首次使用，请设置一个主密码用于加密保存本地服务器列表。此密码只在你本机有效，不会发送到任何服务器。']));
         card.appendChild(h('label', null, [`设置主密码（≥ ${MIN_PWD_LEN} 位）`]));
@@ -403,9 +525,19 @@ function renderLockScreen() {
         card.appendChild(h('label', null, ['再次输入']));
         const p2 = h('input', { type: 'password', autocomplete: 'new-password' }); card.appendChild(p2);
         const err = h('div', { class: 'err' }); card.appendChild(err);
-        const btn = h('button', { class: 'primary', style: 'width:100%;margin-top:14px', text: '创建' });
-        btn.onclick = async () => { err.textContent = ''; if (p1.value.length < MIN_PWD_LEN) { err.textContent = `密码至少 ${MIN_PWD_LEN} 位`; return; } if (p1.value !== p2.value) { err.textContent = '两次输入不一致'; return; } btn.disabled = true; try { await Vault.create(p1.value); renderMain(); } catch (e) { err.textContent = '创建失败：' + e.message; } finally { btn.disabled = false; } };
-        card.appendChild(btn); setTimeout(() => p1.focus(), 50);
+
+        const btn = h('button', { class: 'primary', style: 'width:100%;margin-top:14px;display:block', text: '创建' });
+        btn.onclick = async () => {
+            err.textContent = '';
+            if (p1.value.length < MIN_PWD_LEN) { err.textContent = `密码至少 ${MIN_PWD_LEN} 位`; return; }
+            if (p1.value !== p2.value) { err.textContent = '两次输入不一致'; return; }
+            btn.disabled = true;
+            try { await Vault.create(p1.value); renderMain(); }
+            catch (e) { err.textContent = '创建失败：' + e.message; }
+            finally { btn.disabled = false; }
+        };
+        card.appendChild(btn);
+        setTimeout(() => p1.focus(), 50);
     }
     app.appendChild(h('div', { class: 'lock' }, [card]));
 }
@@ -432,9 +564,8 @@ function renderMain(preferId) {
             h('span', null, ['v' + CURRENT_SCRIPT_VERSION]),
             h('span', { class: 'sep' }, ['|']),
             h('span', null, [String(servers.length) + ' 台服务器']),
-            h('button', { class: 'icon-btn', title: '工具箱', onclick: openToolbox, html: '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M.102 2.223A3.004 3.004 0 0 0 3.78 5.897l6.341 6.252A3.003 3.003 0 0 0 13 16a3 3 0 1 0-.851-5.878L5.897 3.781A3.004 3.004 0 0 0 2.223.1l2.141 2.142L4 4.757l-1.757.364L.102 2.223z"/></svg>' }),
-            OPEN_SOURCE_REPO ? h('button', { class: 'icon-btn', title: OPEN_SOURCE_REPO, 'aria-label': '开源仓库', onclick: () => window.open(OPEN_SOURCE_REPO, '_blank', 'noopener,noreferrer'), html: '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>' }) : null,
         ]),
+        renderTopbarExtras(),
         h('div', { class: 'spacer' }),
         h('button', { onclick: openAddServer, text: '添加服务器' }),
         h('button', { onclick: openImportKeys, text: '导入密钥' }),
@@ -2314,6 +2445,21 @@ function openToolbox() {
     for (const t of TOOLS) tabList.appendChild(h('button', { class: 'tool-tab', 'data-id': t.id, text: t.label, onclick: () => switchTo(t.id) }));
     showModal({ title: '工具箱', width: 820, body: h('div', { style: 'display:flex;margin:-14px -18px' }, [tabList, content]), actions: [{ label: '关闭' }] });
     switchTo('hash');
+}
+function renderTopbarExtras() {
+    const frag = document.createDocumentFragment();
+    frag.appendChild(h('button', {
+        class: 'icon-btn', title: '工具箱', onclick: openToolbox,
+        html: '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M.102 2.223A3.004 3.004 0 0 0 3.78 5.897l6.341 6.252A3.003 3.003 0 0 0 13 16a3 3 0 1 0-.851-5.878L5.897 3.781A3.004 3.004 0 0 0 2.223.1l2.141 2.142L4 4.757l-1.757.364L.102 2.223z"/></svg>',
+    }));
+    if (OPEN_SOURCE_REPO) {
+        frag.appendChild(h('button', {
+            class: 'icon-btn', title: OPEN_SOURCE_REPO, 'aria-label': '开源仓库',
+            onclick: () => window.open(OPEN_SOURCE_REPO, '_blank', 'noopener,noreferrer'),
+            html: '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>',
+        }));
+    }
+    return frag;
 }
 function toolHash() { const inp = h('textarea', { style: 'height:100px;width:100%', placeholder: '输入任意文本' }); const out = h('div', { style: 'font-family:var(--mono);font-size:12px;line-height:1.8;background:#f8f9fb;border:1px solid var(--border);border-radius:4px;padding:10px;min-height:140px;white-space:pre-wrap;word-break:break-all' }); setTimeout(() => { const update = async () => { const u8 = new TextEncoder().encode(inp.value); const sha1v = hex(new Uint8Array(await crypto.subtle.digest('SHA-1', u8))); const sha256v = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', u8))); const sha512v = hex(new Uint8Array(await crypto.subtle.digest('SHA-512', u8))); out.textContent = 'MD5:     ' + md5(inp.value) + '\nSHA-1:   ' + sha1v + '\nSHA-256: ' + sha256v + '\nSHA-512: ' + sha512v + '\nUTF-8 字节数: ' + u8.length; }; inp.oninput = update; update(); }, 30); return h('div', null, [h('label', { style: 'margin-top:0' }, ['输入']), inp, h('label', null, ['输出']), out]); }
 function hmacMd5(keyBytes, msgBytes) { const bs = 64; let k = keyBytes; if (k.length > bs) k = hexToBytes(md5(k)); const pad = new Uint8Array(bs); pad.set(k); const ipad = new Uint8Array(bs), opad = new Uint8Array(bs); for (let i = 0; i < bs; i++) { ipad[i] = pad[i] ^ 0x36; opad[i] = pad[i] ^ 0x5c; } const inner = new Uint8Array(bs + msgBytes.length); inner.set(ipad); inner.set(msgBytes, bs); const innerHash = hexToBytes(md5(inner)); const outer = new Uint8Array(bs + innerHash.length); outer.set(opad); outer.set(innerHash, bs); return hexToBytes(md5(outer)); }
