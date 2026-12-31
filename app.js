@@ -507,7 +507,7 @@ function renderLockScreen() {
             onclick: async () => {
                 const ok = await showModal({
                     title: '清除本地数据', width: 480,
-                    body: `<div>将清除本机保存的：</div><ul style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.7"><li>主密码与加密保险库</li><li>所有服务器配置</li><li>所有 Cloudflare DNS 账户</li><li>界面偏好</li></ul><div class="hint" style="margin-top:8px">服务器上的文件、管理脚本、Cloudflare 上的 DNS 记录<b>不受影响</b>。此操作不可撤销。</div>`,
+                    body: `<div>将清除本机保存的：</div><ul style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.7"><li>主密码与加密保险库</li><li>所有服务器配置</li><li>界面偏好</li></ul>以及其他所有保存在面板本地的数据</li><li><div class="hint" style="margin-top:8px">服务器上的文件、管理脚本、Cloudflare 上的 DNS 记录<b>不受影响</b>。此操作不可撤销。</div>`,
                     actions: [{ label: '取消', value: null }, { label: '确认清除并重置', danger: true, value: true }],
                 });
                 if (!ok) return;
