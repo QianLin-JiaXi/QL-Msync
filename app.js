@@ -475,7 +475,7 @@ function renderLockScreen() {
     }
     const card = h('div', { class: 'lock-card' });
     card.appendChild(h('h1', null, ['QL-Msync']));
-    card.appendChild(h('div', { class: 'sub' }, ['云服务管理终端 · 本地加密']));
+    card.appendChild(h('div', { class: 'sub' }, ['云服务器管理终端 · 本地加密']));
 
     if (Vault.has()) {
         card.appendChild(h('label', null, ['主密码']));
